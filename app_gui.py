@@ -606,6 +606,23 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
                 return os.path.abspath(path)
         return None
 
+    def _clean_restart_env(self) -> Dict[str, str]:
+        """Xóa toàn bộ biến môi trường nội bộ của PyInstaller (_MEIPASS2, _PYI_*) để tiến trình mới tự giải nén Temp sạch."""
+        env = os.environ.copy()
+        for k in list(env.keys()):
+            uk = k.upper()
+            if uk.startswith(("_MEI", "_PYI_")) or uk in ("TCL_LIBRARY", "TK_LIBRARY", "PYTHONHOME", "PYTHONPATH"):
+                env.pop(k, None)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass and "PATH" in env:
+            norm_mei = os.path.normcase(os.path.abspath(meipass))
+            parts = [
+                p for p in env["PATH"].split(os.pathsep)
+                if p and not os.path.normcase(os.path.abspath(p)).startswith(norm_mei)
+            ]
+            env["PATH"] = os.pathsep.join(parts)
+        return env
+
     def _launch_source_exe_update(self, source_dir: str, current_exe: str, current_dir: str):
         """Biên dịch lại từ thư mục mã nguồn, đồng bộ file EXE/Extension sang bản đang chạy và tự mở lại."""
         bat_path = os.path.join(tempfile.gettempdir(), "yt_tool_update_exe.bat")
@@ -619,12 +636,21 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             "@echo off\r\n"
             "chcp 65001 >nul\r\n"
             "title Dang cap nhat & dong bo YouTubeDownloader.exe...\r\n"
+            "set \"_MEIPASS2=\"\r\n"
+            "set \"_PYI_APPLICATION_HOME_DIR=\"\r\n"
+            "set \"_PYI_ARCHIVE_FILE=\"\r\n"
+            "set \"_PYI_PARENT_PROCESS_LEVEL=\"\r\n"
+            "set \"_PYI_SPLASH_IPC=\"\r\n"
+            "set \"TCL_LIBRARY=\"\r\n"
+            "set \"TK_LIBRARY=\"\r\n"
+            "set \"PYTHONHOME=\"\r\n"
+            "set \"PYTHONPATH=\"\r\n"
             "echo ============================================================\r\n"
             "echo   DANG DONG BO MA NGUON MOI NHAT CHO YOUTUBE DOWNLOADER\r\n"
             "echo ============================================================\r\n"
             "echo.\r\n"
             "echo [1/4] Dang dong phien ban cu de mo khoa file...\r\n"
-            "timeout /t 1 /nobreak >nul\r\n"
+            "timeout /t 2 /nobreak >nul\r\n"
             "taskkill /F /IM YouTubeDownloader.exe >nul 2>&1\r\n"
             "timeout /t 1 /nobreak >nul\r\n"
             "\r\n"
@@ -666,13 +692,19 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             ")\r\n"
             "\r\n"
             "echo [4/4] Cap nhat hoan tat! Dang mo lai phan mem...\r\n"
-            f"start \"\" \"{current_exe}\"\r\n"
+            f"start \"\" /D \"{current_dir}\" \"{current_exe}\"\r\n"
             "timeout /t 2 >nul\r\n"
             "exit\r\n"
         )
         with open(bat_path, "w", encoding="utf-8") as f:
             f.write(bat_content)
-        subprocess.Popen(["cmd", "/c", bat_path], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        subprocess.Popen(
+            ["cmd", "/c", bat_path],
+            env=self._clean_restart_env(),
+            cwd=tempfile.gettempdir(),
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        )
         self.destroy()
 
     def on_update_tool(self):
@@ -976,13 +1008,26 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             "@echo off\r\n"
             "chcp 65001 >nul\r\n"
             "title Dang cap nhat YouTube Downloader...\r\n"
+            "set \"_MEIPASS2=\"\r\n"
+            "set \"_PYI_APPLICATION_HOME_DIR=\"\r\n"
+            "set \"_PYI_ARCHIVE_FILE=\"\r\n"
+            "set \"_PYI_PARENT_PROCESS_LEVEL=\"\r\n"
+            "set \"_PYI_SPLASH_IPC=\"\r\n"
+            "set \"TCL_LIBRARY=\"\r\n"
+            "set \"TK_LIBRARY=\"\r\n"
+            "set \"PYTHONHOME=\"\r\n"
+            "set \"PYTHONPATH=\"\r\n"
             "echo ============================================================\r\n"
             "echo   DANG CAP NHAT PHIEN BAN MOI CHO YOUTUBE DOWNLOADER...\r\n"
             "echo ============================================================\r\n"
-            "timeout /t 1 /nobreak >nul\r\n"
+            "timeout /t 2 /nobreak >nul\r\n"
             "taskkill /F /IM YouTubeDownloader.exe >nul 2>&1\r\n"
             "timeout /t 1 /nobreak >nul\r\n"
             f"copy /Y \"{new_exe}\" \"{current_exe}\" >nul\r\n"
+            "if %ERRORLEVEL% NEQ 0 (\r\n"
+            "    timeout /t 2 /nobreak >nul\r\n"
+            f"    copy /Y \"{new_exe}\" \"{current_exe}\" >nul\r\n"
+            ")\r\n"
             "if %ERRORLEVEL% NEQ 0 (\r\n"
             "    echo [LOI] Khong the ghi de file YouTubeDownloader.exe!\r\n"
             "    pause\r\n"
@@ -993,13 +1038,19 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             f"if exist \"{cfg_src}\" copy /Y \"{cfg_src}\" \"{os.path.join(current_dir, 'update_config.json')}\" >nul\r\n"
             f"{cleanup_line}"
             "echo [OK] Cap nhat thanh cong! Dang mo lai phan mem...\r\n"
-            f"start \"\" \"{current_exe}\"\r\n"
-            "timeout /t 1 >nul\r\n"
+            f"start \"\" /D \"{current_dir}\" \"{current_exe}\"\r\n"
+            "timeout /t 2 >nul\r\n"
             "exit\r\n"
         )
         with open(bat_path, "w", encoding="utf-8") as f:
             f.write(bat_content)
-        subprocess.Popen(["cmd", "/c", bat_path], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        subprocess.Popen(
+            ["cmd", "/c", bat_path],
+            env=self._clean_restart_env(),
+            cwd=tempfile.gettempdir(),
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        )
         self.destroy()
 
     def _extract_and_apply_zip(self, zip_path: str, current_exe: str, current_dir: str, parent_dlg: Optional[tk.Toplevel] = None):
