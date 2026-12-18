@@ -22,6 +22,7 @@ except ImportError:
 from downloader import YouTubeTool, extract_video_id, sanitize_filename, clean_video_title, detect_video_language, is_channel_url, fetch_url
 
 DEFAULT_SOURCE_DIR = r"C:\Users\Admin\.gemini\antigravity\scratch\youtube-downloader"
+DEFAULT_REMOTE_UPDATE_URL = "https://github.com/thach20003/youtube-downloader/releases/latest/download/YouTube_Tool_Portable.zip"
 
 
 # ==============================================================================
@@ -802,17 +803,21 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         ).pack(side="left")
         tk.Button(btn_row, text="Hủy", font=("Segoe UI", 9), bg="#52525b", fg="#fff", relief="flat", padx=14, pady=7, cursor="hand2", command=dlg.destroy).pack(side="right")
 
+
     def _read_update_config(self, current_dir: str) -> Dict:
         config_path = os.path.join(current_dir, "update_config.json")
+        data = {}
         try:
             if os.path.isfile(config_path):
                 with open(config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        return data
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
         except Exception:
             pass
-        return {}
+        if not (data.get("update_url") or "").strip():
+            data["update_url"] = DEFAULT_REMOTE_UPDATE_URL
+        return data
 
     def _check_auto_remote_update_then_fallback(self, current_exe: str, current_dir: str):
         cfg = self._read_update_config(current_dir)
@@ -963,6 +968,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         new_base = os.path.dirname(os.path.abspath(new_exe))
         ext_src = os.path.join(new_base, "chrome_extension")
         shortcut_src = os.path.join(new_base, "Tao_Shortcut_Desktop.bat")
+        cfg_src = os.path.join(new_base, "update_config.json")
         bat_path = os.path.join(tempfile.gettempdir(), "yt_tool_copy_update.bat")
 
         cleanup_line = f"rmdir /S /Q \"{cleanup_dir}\" >nul 2>&1\r\n" if cleanup_dir else ""
@@ -984,6 +990,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             ")\r\n"
             f"if exist \"{ext_src}\" xcopy /E /I /Y \"{ext_src}\" \"{os.path.join(current_dir, 'chrome_extension')}\" >nul\r\n"
             f"if exist \"{shortcut_src}\" copy /Y \"{shortcut_src}\" \"{os.path.join(current_dir, 'Tao_Shortcut_Desktop.bat')}\" >nul\r\n"
+            f"if exist \"{cfg_src}\" copy /Y \"{cfg_src}\" \"{os.path.join(current_dir, 'update_config.json')}\" >nul\r\n"
             f"{cleanup_line}"
             "echo [OK] Cap nhat thanh cong! Dang mo lai phan mem...\r\n"
             f"start \"\" \"{current_exe}\"\r\n"
@@ -1029,13 +1036,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
     def _open_remote_update_dialog(self, current_exe: str, current_dir: str):
         """Hộp thoại cập nhật dành cho máy khác (chọn file ZIP, chọn thư mục, hoặc tải qua Link URL)."""
         config_path = os.path.join(current_dir, "update_config.json")
-        saved_url = ""
-        try:
-            if os.path.isfile(config_path):
-                with open(config_path, "r", encoding="utf-8") as f:
-                    saved_url = json.load(f).get("update_url", "")
-        except Exception:
-            pass
+        saved_url = (self._read_update_config(current_dir).get("update_url") or "").strip()
 
         dlg = tk.Toplevel(self)
         dlg.title("Cập nhật YouTube Downloader")
