@@ -1,0 +1,35 @@
+name: Build & Publish YouTube Downloader
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build EXE and Portable ZIP
+        run: python build_exe.py --no-open-folder
+
+      - name: Publish to Latest Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest dist/YouTube_Tool_Portable.zip --clobber
+          else
+            gh release create latest dist/YouTube_Tool_Portable.zip --title "YouTube Downloader (Latest)" --notes "Tu dong dong goi ban moi nhat"
+          fi
