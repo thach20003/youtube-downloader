@@ -64,6 +64,13 @@ def create_desktop_shortcut(exe_path: str, shortcut_name: str = "YouTube Downloa
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     print("=" * 65)
     print("   DONG GOI YOUTUBE DOWNLOADER THANH FILE EXE DOC LAP")
     print("=" * 65)
@@ -242,20 +249,23 @@ def main():
                 rel_path = os.path.relpath(full_path, portable_dir)
                 zf.write(full_path, os.path.join("YouTube_Tool_Portable", rel_path))
 
-    # 5. Tao Shortcut ngay ngoai man hinh Desktop
-    print("\n[5/5] Dang tao bieu tuong Shortcut ngoai man hinh Desktop de su dung ngay...")
-    create_desktop_shortcut(exe_path, "YouTube Downloader")
+    # 5. Tao Shortcut ngay ngoai man hinh Desktop (bo qua tren may chu CI)
+    is_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
+    if not is_ci:
+        print("\n[5/5] Dang tao bieu tuong Shortcut ngoai man hinh Desktop de su dung ngay...")
+        create_desktop_shortcut(exe_path, "YouTube Downloader")
 
     print("\n" + "=" * 65)
     print("   DONG GOI & CAI DAT HOAN TAT!")
     print("=" * 65)
-    print("✓ Bieu tuong 'YouTube Downloader' da duoc tao tren Desktop.")
-    print("  -> Ban co the ra ngoai man hinh Desktop va mo len su dung ngay!")
-    print(f"✓ File ZIP de gui sang may khac: {zip_path}")
+    if not is_ci:
+        print("[OK] Bieu tuong 'YouTube Downloader' da duoc tao tren Desktop.")
+        print("  -> Ban co the ra ngoai man hinh Desktop va mo len su dung ngay!")
+    print(f"[OK] File ZIP de gui sang may khac: {zip_path}")
     print("=" * 65)
 
-    # Mo thu muc dist (bo qua khi dang tu dong update tu trong app)
-    if sys.platform == "win32" and "--no-open-folder" not in sys.argv:
+    # Mo thu muc dist (bo qua khi dang tu dong update tu trong app hoac tren CI)
+    if sys.platform == "win32" and not is_ci and "--no-open-folder" not in sys.argv:
         try:
             os.startfile(dist_dir)
         except Exception:
