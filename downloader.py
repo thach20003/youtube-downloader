@@ -54,10 +54,9 @@ def get_session():
         )
         sess.mount('https://', adapter)
         sess.mount('http://', adapter)
-        # Đặt cookie CONSENT=YES+ để vượt màn hình hỏi Cookie/GDPR khi bật VPN (Châu Âu, Anh, v.v.)
+        # Dùng CONSENT=YES+ trung tính; chỉ nạp thêm SOCS nếu IP thực sự gặp màn hình consent.youtube.com (EU/UK)
         for dom in ('.youtube.com', '.google.com'):
-            sess.cookies.set('CONSENT', 'YES+cb.20210328-17-p0.en+FX+999', domain=dom)
-            sess.cookies.set('SOCS', 'CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY', domain=dom)
+            sess.cookies.set('CONSENT', 'YES+1', domain=dom)
         _thread_local.session = sess
     return sess
 
@@ -182,6 +181,44 @@ def detect_video_language(title: str) -> str:
     return 'en'
 
 
+def title_matches_lang(title: str, lang: str) -> bool:
+    """Kiểm tra tiêu đề hiện tại đã mang đúng ngôn ngữ/bộ chữ của target_lang hay chưa."""
+    if not title or title.startswith("YouTube Video"):
+        return False
+    code = (lang or "").lower().split('-')[0].split('_')[0]
+    if code == 'ko':
+        return bool(re.search(r'[\uAC00-\uD7A3\u1100-\u11FF\u3130-\u318F]', title))
+    if code == 'ja':
+        if re.search(r'[\u3040-\u309F\u30A0-\u30FF]', title):
+            return True
+        return bool(re.search(r'[\u4E00-\u9FFF]', title)) and not re.search(r'[\uAC00-\uD7A3]', title)
+    if code == 'vi':
+        return bool(re.search(r'[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđĐ]', title, re.IGNORECASE))
+    if code == 'zh':
+        return bool(re.search(r'[\u4E00-\u9FFF]', title)) and not re.search(r'[\u3040-\u30FF\uAC00-\uD7A3]', title)
+    if code == 'en':
+        has_latin = bool(re.search(r'[A-Za-z]', title))
+        has_other = bool(re.search(
+            r'[\u3040-\u30FF\uAC00-\uD7A3\u4E00-\u9FFFàáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđĐ]',
+            title,
+            re.IGNORECASE
+        ))
+        return has_latin and not has_other
+    return True
+
+
+def _accept_lang_for(lang_hint: Optional[str]) -> Optional[str]:
+    code = (lang_hint or "").lower().split('-')[0].split('_')[0]
+    mapping = {
+        'ko': 'ko-KR,ko;q=0.9,en-US;q=0.6,en;q=0.5',
+        'ja': 'ja-JP,ja;q=0.9,en-US;q=0.6,en;q=0.5',
+        'vi': 'vi-VN,vi;q=0.9,en-US;q=0.6,en;q=0.5',
+        'en': 'en-US,en;q=0.9',
+        'zh': 'zh-CN,zh;q=0.9,en;q=0.6',
+    }
+    return mapping.get(code)
+
+
 def sanitize_filename(name: str, max_length: int = 100, auto_clean_title: bool = True) -> str:
     """Loại bỏ các ký tự không hợp lệ trong tên file/thư mục Windows và làm sạch tiêu đề."""
     if auto_clean_title:
@@ -285,7 +322,6 @@ def _default_web_headers(custom_headers: Optional[Dict] = None) -> Dict[str, str
         'Origin': 'https://www.youtube.com',
         'Accept': '*/*',
         'Accept-Encoding': 'gzip, deflate',
-        'Accept-Language': 'ko,ja,vi,en-US;q=0.9,en;q=0.8',
     }
     if custom_headers:
         for k, v in custom_headers.items():
@@ -294,6 +330,15 @@ def _default_web_headers(custom_headers: Optional[Dict] = None) -> Dict[str, str
             else:
                 headers[k] = v
     return headers
+
+
+def _apply_consent_cookies(session):
+    """Nạp đầy đủ cookie CONSENT + SOCS khi gặp tường GDPR consent.youtube.com."""
+    if not session:
+        return
+    for dom in ('.youtube.com', '.google.com'):
+        session.cookies.set('CONSENT', 'YES+cb.20210328-17-p0.en+FX+999', domain=dom)
+        session.cookies.set('SOCS', 'CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY', domain=dom)
 
 
 def fetch_url(url: str, timeout: int = 10, custom_headers: Optional[Dict] = None) -> bytes:
@@ -309,9 +354,9 @@ def fetch_url(url: str, timeout: int = 10, custom_headers: Optional[Dict] = None
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
                     time.sleep((1.2 * (attempt + 1)) + random.uniform(0.1, 0.5))
                     continue
-                # Nếu VPN IP ở Châu Âu bị chuyển sang consent.youtube.com thì nạp lại cookie YES và thử lại
-                if 'consent.youtube.com' in (resp.url or '').lower() and attempt < 2:
-                    reset_session()
+                # Nếu VPN IP ở Châu Âu bị chuyển sang consent.youtube.com thì nạp thêm cookie SOCS và thử lại
+                if ('consent.youtube.com' in (resp.url or '').lower() or b'consent.youtube.com' in resp.content[:4096]) and attempt < 2:
+                    _apply_consent_cookies(session)
                     continue
                 resp.raise_for_status()
                 return resp.content
@@ -650,11 +695,24 @@ def _fetch_innertube_keys(video_id: str) -> Tuple[Optional[str], Optional[str]]:
     return api_key, visitor_data
 
 
-def _gl_for_lang(lang_hint: str) -> str:
-    return "KR" if lang_hint == "ko" else ("JP" if lang_hint == "ja" else ("VN" if lang_hint == "vi" else "US"))
+def _gl_for_lang(lang_hint: Optional[str]) -> Optional[str]:
+    code = (lang_hint or "").lower().split('-')[0].split('_')[0]
+    return {"ko": "KR", "ja": "JP", "vi": "VN", "en": "US", "zh": "TW"}.get(code)
 
 
-def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[Dict], Optional[str], Optional[str]]:
+def _client_locale_fields(lang_hint: Optional[str]) -> Dict[str, str]:
+    """Chỉ gắn hl/gl khi có ngôn ngữ cụ thể; nếu None/auto thì để YouTube tự dùng theo IP/video gốc."""
+    code = (lang_hint or "").lower().split('-')[0].split('_')[0]
+    if code in ("ko", "ja", "vi", "en", "zh"):
+        out = {"hl": code}
+        gl = _gl_for_lang(code)
+        if gl:
+            out["gl"] = gl
+        return out
+    return {}
+
+
+def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> Tuple[List[Dict], Optional[str], Optional[str]]:
     """
     Gọi YouTube InnerTube API (WEB_EMBEDDED_PLAYER / ANDROID_VR / TVHTML5 / MWEB) siêu nhanh.
     Trả về đồng thời: (danh_sách_phụ_đề, tiêu_đề_video, tác_giả)
@@ -665,12 +723,15 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
         if api_key else
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     )
-    gl_code = _gl_for_lang(lang_hint)
+    locale_fields = _client_locale_fields(lang_hint)
+    accept_lang = _accept_lang_for(lang_hint)
 
     def add_visitor(base_h: Dict[str, str]) -> Dict[str, str]:
         h = dict(base_h)
         if visitor_data:
             h['X-Goog-Visitor-Id'] = visitor_data
+        if accept_lang:
+            h['Accept-Language'] = accept_lang
         return h
 
     configs = [
@@ -688,8 +749,7 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
                     "client": {
                         "clientName": "WEB_EMBEDDED_PLAYER",
                         "clientVersion": "1.20260101.01.00",
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     },
                     "thirdParty": {
                         "embedUrl": f"https://www.youtube.com/embed/{video_id}"
@@ -719,8 +779,7 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
                         "deviceMake": "Oculus",
                         "deviceModel": "Quest 3",
                         "androidSdkVersion": 32,
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -743,8 +802,7 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
                     "client": {
                         "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
                         "clientVersion": "2.0",
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     },
                     "thirdParty": {
                         "embedUrl": "https://www.youtube.com/"
@@ -768,8 +826,7 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
                     "client": {
                         "clientName": "MWEB",
                         "clientVersion": "2.20250312.01.00",
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -803,18 +860,23 @@ def get_info_from_innertube(video_id: str, lang_hint: str = "ko") -> Tuple[List[
     return [], best_title, best_author
 
 
-def get_caption_tracks_from_webpage(video_id: str) -> Tuple[List[Dict], Optional[str], Optional[str]]:
-    """Cào trực tiếp HTML trang xem video https://www.youtube.com/watch?v=... (hỗ trợ cả fallback m.youtube.com khi VPN bị consent)."""
+def get_caption_tracks_from_webpage(video_id: str, lang_hint: Optional[str] = None) -> Tuple[List[Dict], Optional[str], Optional[str]]:
+    """Cào trực tiếp HTML trang xem video https://www.youtube.com/watch?v=... theo ngôn ngữ đã chọn (không ép hl=en)."""
     title = None
     author = None
     tracks = []
 
+    loc = _client_locale_fields(lang_hint)
+    hl_param = f"&hl={loc['hl']}" if loc.get('hl') else ""
+    accept_lang = _accept_lang_for(lang_hint)
+    req_h = {'Accept-Language': accept_lang} if accept_lang else None
+
     for page_url in (
-        f"https://www.youtube.com/watch?v={video_id}&hl=en",
-        f"https://m.youtube.com/watch?v={video_id}&hl=en",
+        f"https://www.youtube.com/watch?v={video_id}{hl_param}",
+        f"https://m.youtube.com/watch?v={video_id}{hl_param}",
     ):
         try:
-            raw_html = fetch_url(page_url, timeout=10).decode('utf-8', errors='ignore')
+            raw_html = fetch_url(page_url, timeout=10, custom_headers=req_h).decode('utf-8', errors='ignore')
         except Exception:
             continue
 
@@ -861,7 +923,7 @@ def get_caption_tracks_from_webpage(video_id: str) -> Tuple[List[Dict], Optional
     return tracks, title, author
 
 
-def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") -> List[List[Dict]]:
+def iter_innertube_mobile_track_batches(video_id: str, lang_hint: Optional[str] = None) -> List[List[Dict]]:
     """
     Trả về từng nhóm track từ các InnerTube client khác nhau (ANDROID_VR, TVHTML5, IOS, ANDROID, MWEB).
     Giúp caller thử từng client lần lượt nếu URL timedtext của client trước bị chặn khi bật VPN.
@@ -872,12 +934,15 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
         if api_key else
         "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
     )
-    gl_code = _gl_for_lang(lang_hint)
+    locale_fields = _client_locale_fields(lang_hint)
+    accept_lang = _accept_lang_for(lang_hint)
 
     def make_headers(base_h: Dict[str, str]) -> Dict[str, str]:
         h = dict(base_h)
         if visitor_data:
             h['X-Goog-Visitor-Id'] = visitor_data
+        if accept_lang:
+            h['Accept-Language'] = accept_lang
         return h
 
     client_configs = [
@@ -897,8 +962,7 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
                         "deviceMake": "Oculus",
                         "deviceModel": "Quest 3",
                         "androidSdkVersion": 32,
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -921,8 +985,7 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
                     "client": {
                         "clientName": "TVHTML5",
                         "clientVersion": "7.20250312.16.00",
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -944,8 +1007,7 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
                         "clientName": "IOS",
                         "clientVersion": "20.10.4",
                         "deviceModel": "iPhone16,2",
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -967,8 +1029,7 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
                         "clientName": "ANDROID",
                         "clientVersion": "20.10.38",
                         "androidSdkVersion": 34,
-                        "hl": lang_hint or "en",
-                        "gl": gl_code
+                        **locale_fields
                     }
                 },
                 "videoId": video_id,
@@ -977,7 +1038,6 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
             }
         )
     ]
-
 
     batches: List[List[Dict]] = []
     for client_ua, raw_headers, payload in client_configs:
@@ -998,10 +1058,182 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: str = "ko") ->
     return batches
 
 
-def get_caption_tracks_innertube_mobile(video_id: str, lang_hint: str = "ko") -> List[Dict]:
+
+def get_caption_tracks_innertube_mobile(video_id: str, lang_hint: Optional[str] = None) -> List[Dict]:
     """Lấy danh sách track đầu tiên từ Mobile/TV InnerTube client."""
     batches = iter_innertube_mobile_track_batches(video_id, lang_hint=lang_hint)
     return batches[0] if batches else []
+
+
+def fetch_localized_youtube_title(video_id: str, target_lang: str) -> Optional[str]:
+    """
+    Lấy tiêu đề video bản địa hóa từ YouTube theo đúng ngôn ngữ target_lang (vd: ja -> tiêu đề tiếng Nhật).
+    Trả về tiêu đề đầu tiên khớp bộ chữ target_lang, hoặc tiêu đề YouTube trả về khi ép hl=target_lang.
+    """
+    loc = _client_locale_fields(target_lang)
+    if not loc:
+        return None
+    accept_lang = _accept_lang_for(target_lang)
+    api_key, visitor_data = _fetch_innertube_keys(video_id)
+    api_url = (
+        f"https://www.youtube.com/youtubei/v1/player?key={api_key}&prettyPrint=false"
+        if api_key else
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    )
+    fallback_title = None
+
+    def make_h(extra: Dict[str, str]) -> Dict[str, str]:
+        h = dict(extra)
+        if visitor_data:
+            h['X-Goog-Visitor-Id'] = visitor_data
+        if accept_lang:
+            h['Accept-Language'] = accept_lang
+        return h
+
+    candidates = [
+        (
+            make_h({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': f'https://www.youtube.com/watch?v={video_id}',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '1',
+                'X-YouTube-Client-Version': '2.20250312.00.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250312.00.00",
+                        **loc
+                    }
+                },
+                "videoId": video_id
+            }
+        ),
+        (
+            make_h({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': f'https://www.youtube.com/embed/{video_id}',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '56',
+                'X-YouTube-Client-Version': '1.20260101.01.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "WEB_EMBEDDED_PLAYER",
+                        "clientVersion": "1.20260101.01.00",
+                        **loc
+                    },
+                    "thirdParty": {"embedUrl": f"https://www.youtube.com/embed/{video_id}"}
+                },
+                "videoId": video_id
+            }
+        ),
+        (
+            make_h({
+                'Content-Type': 'application/json',
+                'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+                'X-YouTube-Client-Name': '28',
+                'X-YouTube-Client-Version': '1.65.10'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.65.10",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "androidSdkVersion": 32,
+                        **loc
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        )
+    ]
+
+    for hdrs, payload in candidates:
+        try:
+            data = post_json(api_url, payload, hdrs, timeout=7)
+            if not data:
+                continue
+            t = (data.get('videoDetails') or {}).get('title')
+            if t:
+                if title_matches_lang(t, target_lang):
+                    return t
+                fallback_title = fallback_title or t
+        except Exception:
+            continue
+
+    try:
+        watch_h = {'Accept-Language': accept_lang} if accept_lang else None
+        raw_html = fetch_url(f"https://www.youtube.com/watch?v={video_id}&hl={loc['hl']}", timeout=8, custom_headers=watch_h).decode('utf-8', errors='ignore')
+        t_m = re.search(r'<title>(.*?)</title>', raw_html)
+        if t_m:
+            t_clean = re.sub(r'\s*-\s*YouTube$', '', html.unescape(t_m.group(1))).strip()
+            if t_clean and 'before you continue' not in t_clean.lower():
+                if title_matches_lang(t_clean, target_lang):
+                    return t_clean
+                fallback_title = fallback_title or t_clean
+    except Exception:
+        pass
+
+    return fallback_title
+
+
+def translate_title_to_lang(title: str, target_lang: str) -> Optional[str]:
+    """Dịch tiêu đề sang ngôn ngữ mục tiêu khi video trên YouTube chỉ có tiêu đề ngôn ngữ khác."""
+    if not title or not target_lang:
+        return None
+    code = target_lang.lower().split('-')[0].split('_')[0]
+    tl_map = {'ko': 'ko', 'ja': 'ja', 'vi': 'vi', 'en': 'en', 'zh': 'zh-CN'}
+    tl = tl_map.get(code)
+    if not tl:
+        return None
+    try:
+        q = urllib.parse.quote(title)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={q}"
+        raw = fetch_url(url, timeout=6, custom_headers={'Referer': '', 'Origin': '', 'Accept-Language': None})
+        data = json.loads(raw.decode('utf-8', errors='ignore'))
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            translated = "".join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0])
+            translated = re.sub(r'\s+', ' ', translated).strip()
+            if translated:
+                return translated
+    except Exception:
+        pass
+    return None
+
+
+def resolve_localized_title(video_id: str, current_title: str, target_lang: str, allow_translate: bool = False) -> str:
+    """
+    Đảm bảo tiêu đề video khớp đúng ngôn ngữ phụ đề được chọn:
+    1. Nếu current_title đã đúng ngôn ngữ target_lang -> giữ nguyên ngay.
+    2. Hỏi lại YouTube với hl=target_lang (lấy tiêu đề bản địa hóa chính thức của YouTube).
+    3. Nếu YouTube chỉ có tiêu đề tiếng khác và allow_translate=True -> dịch tiêu đề sang target_lang.
+    """
+    code = (target_lang or "").lower().split('-')[0].split('_')[0]
+    if code not in ('ko', 'ja', 'vi', 'en', 'zh'):
+        return current_title
+    if current_title and not current_title.startswith("YouTube Video") and title_matches_lang(current_title, code):
+        return current_title
+
+    yt_loc = fetch_localized_youtube_title(video_id, code)
+    if yt_loc and title_matches_lang(yt_loc, code):
+        return yt_loc
+
+    base_title = yt_loc or current_title
+    if allow_translate and base_title and not base_title.startswith("YouTube Video"):
+        cleaned = clean_video_title(base_title)
+        translated = translate_title_to_lang(cleaned, code)
+        if translated:
+            return translated
+    return base_title
 
 
 def get_transcript_innertube_srt(video_id: str, target_lang: str = "auto", require_both: bool = True) -> Tuple[str, Optional[Dict]]:
@@ -1023,15 +1255,19 @@ def get_transcript_innertube_srt(video_id: str, target_lang: str = "auto", requi
         if visitor_data:
             web_headers['X-Goog-Visitor-Id'] = visitor_data
 
+        gl_c = _gl_for_lang(target_lang)
+        next_client = {
+            "clientName": "WEB",
+            "clientVersion": "2.20250312.00.00",
+            "hl": "en",
+        }
+        if gl_c:
+            next_client["gl"] = gl_c
+
         next_url = f"https://www.youtube.com/youtubei/v1/next?key={api_key}&prettyPrint=false" if api_key else "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
         next_payload = {
             "context": {
-                "client": {
-                    "clientName": "WEB",
-                    "clientVersion": "2.20250312.00.00",
-                    "hl": "en",
-                    "gl": _gl_for_lang(target_lang)
-                }
+                "client": next_client
             },
             "videoId": video_id
         }
@@ -1048,12 +1284,7 @@ def get_transcript_innertube_srt(video_id: str, target_lang: str = "auto", requi
         def fetch_transcript_json(params_token: str) -> Optional[Dict]:
             payload = {
                 "context": {
-                    "client": {
-                        "clientName": "WEB",
-                        "clientVersion": "2.20250312.00.00",
-                        "hl": "en",
-                        "gl": _gl_for_lang(target_lang)
-                    }
+                    "client": dict(next_client)
                 },
                 "params": params_token
             }
@@ -1190,14 +1421,19 @@ class YouTubeTool:
         self,
         url: str,
         custom_caption_tracks: Optional[List[Dict]] = None,
-        initial_title: Optional[str] = None
+        initial_title: Optional[str] = None,
+        preferred_lang: Optional[str] = None
     ) -> Dict:
         """
         Lấy thông tin video, thumbnail và danh sách phụ đề có sẵn SIÊU TỐC.
+        Tôn trọng preferred_lang (hoặc IP VPN/ngôn ngữ gốc khi để 'auto') để không bị ép về tiêu đề tiếng Anh.
         """
         video_id = extract_video_id(url)
         if not video_id:
             raise ValueError("Đường link YouTube không hợp lệ!")
+
+        pref_clean = (preferred_lang or "").strip().lower()
+        explicit_pref = pref_clean if pref_clean not in ("", "auto", "all") else None
 
         info_result = {
             'id': video_id,
@@ -1213,15 +1449,25 @@ class YouTubeTool:
         if custom_caption_tracks:
             subs_list.extend(parse_raw_caption_tracks(custom_caption_tracks))
 
-        # Nhận diện ngôn ngữ gợi ý từ tiêu đề có sẵn
-        lang_hint = detect_video_language(info_result['title'])
+        # Gợi ý ngôn ngữ: ưu tiên lựa chọn người dùng -> hoặc chữ Hàn/Nhật/Việt trong tiêu đề sẵn có (KHÔNG tự ép 'en')
+        if explicit_pref:
+            lang_hint = explicit_pref
+        elif initial_title and not initial_title.startswith("YouTube Video"):
+            det = detect_video_language(initial_title)
+            lang_hint = det if det != 'en' else None
+        else:
+            lang_hint = None
+
+        need_localized_title = bool(explicit_pref and not title_matches_lang(info_result['title'], explicit_pref))
 
         # 2. Gọi InnerTube API (~120ms, trả về cả Title + Tracks trong 1 lượt)
-        if not subs_list or info_result['title'].startswith("YouTube Video"):
+        if not subs_list or info_result['title'].startswith("YouTube Video") or need_localized_title:
             inner_tracks, inner_title, inner_author = get_info_from_innertube(video_id, lang_hint=lang_hint)
-            if inner_title:
+            if inner_title and (info_result['title'].startswith("YouTube Video") or (explicit_pref and title_matches_lang(inner_title, explicit_pref))):
                 info_result['title'] = inner_title
-                lang_hint = detect_video_language(inner_title)
+                if not explicit_pref:
+                    det = detect_video_language(inner_title)
+                    lang_hint = det if det != 'en' else None
             if inner_author:
                 info_result['author'] = inner_author
             for it in inner_tracks:
@@ -1230,10 +1476,12 @@ class YouTubeTool:
 
         # 3. Fallback cào HTML trang xem video nếu InnerTube chưa có
         if not subs_list:
-            web_tracks, web_title, web_author = get_caption_tracks_from_webpage(video_id)
-            if web_title and info_result['title'].startswith("YouTube Video"):
+            web_tracks, web_title, web_author = get_caption_tracks_from_webpage(video_id, lang_hint=lang_hint)
+            if web_title and (info_result['title'].startswith("YouTube Video") or (explicit_pref and title_matches_lang(web_title, explicit_pref))):
                 info_result['title'] = web_title
-                lang_hint = detect_video_language(web_title)
+                if not explicit_pref:
+                    det = detect_video_language(web_title)
+                    lang_hint = det if det != 'en' else None
             if web_author and info_result['author'] == "Unknown":
                 info_result['author'] = web_author
             for wt in web_tracks:
@@ -1253,7 +1501,7 @@ class YouTubeTool:
         # 6. yt-dlp (chế độ nhanh không dùng cookie trình duyệt; cookie sẽ dùng ở bước tải cứu cánh nếu bị VPN bot-check)
         if not subs_list and yt_dlp:
             yt_tracks, yt_title, yt_author, yt_thumb = self._get_tracks_from_ytdlp(video_id, quick=True, include_browser_cookies=False)
-            if yt_title:
+            if yt_title and info_result['title'].startswith("YouTube Video"):
                 info_result['title'] = yt_title
             if yt_author and info_result['author'] == "Unknown":
                 info_result['author'] = yt_author
@@ -1267,10 +1515,13 @@ class YouTubeTool:
         if info_result['author'] == "Unknown" or info_result['title'].startswith("YouTube Video"):
             try:
                 oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
-                content = fetch_url(oembed_url, timeout=5)
+                oembed_h = {'Accept-Language': _accept_lang_for(lang_hint)} if _accept_lang_for(lang_hint) else None
+                content = fetch_url(oembed_url, timeout=5, custom_headers=oembed_h)
                 data = json.loads(content.decode('utf-8'))
-                info_result['title'] = data.get('title', info_result['title'])
-                info_result['author'] = data.get('author_name', info_result['author'])
+                if info_result['title'].startswith("YouTube Video"):
+                    info_result['title'] = data.get('title', info_result['title'])
+                if info_result['author'] == "Unknown":
+                    info_result['author'] = data.get('author_name', info_result['author'])
             except Exception:
                 pass
 
@@ -1663,6 +1914,14 @@ class YouTubeTool:
             reason = f" ({sub_errors[-1][:90]})" if sub_errors else ""
             raise RuntimeError(f"Video không có phụ đề (.srt) trên YouTube{reason}")
 
+        # Đồng bộ lại tiêu đề/tên thư mục theo đúng ngôn ngữ file sub thực tế đã tải được
+        if srt_content and successful_sub:
+            actual_sub_code = (successful_sub.get('code') or '').lower().split('-')[0].split('_')[0]
+            if actual_sub_code in ('ko', 'ja', 'vi', 'en', 'zh') and not title_matches_lang(title, actual_sub_code):
+                title = resolve_localized_title(video_id, title, actual_sub_code, allow_translate=True)
+                video_info['title'] = title
+                safe_folder_name = sanitize_filename(title)
+
         target_folder = os.path.join(base_output_dir, safe_folder_name)
         saved_files = []
         errors = []
@@ -1720,20 +1979,37 @@ class YouTubeTool:
         info = self.get_info(
             url,
             custom_caption_tracks=custom_caption_tracks,
-            initial_title=initial_title
+            initial_title=initial_title,
+            preferred_lang=preferred_lang
         )
         raw_title = info.get('title') or video_id
-        clean_name = sanitize_filename(raw_title)
+        subs = info.get('subtitles', [])
 
-        # 1. TỰ ĐỘNG NHẬN DIỆN NGÔN NGỮ CỦA VIDEO THEO TIÊU ĐỀ THỰC TẾ:
-        # Tiêu đề có tiếng Hàn (Hangul) -> target_lang = 'ko'
-        # Tiêu đề có tiếng Nhật (Hiragana/Katakana) -> target_lang = 'ja'
-        if preferred_lang and preferred_lang.lower() not in ('auto', 'all', ''):
-            target_lang = preferred_lang.lower()
+        # 1. TỰ ĐỘNG NHẬN DIỆN NGÔN NGỮ & ĐỒNG BỘ TIÊU ĐỀ THEO NGÔN NGỮ SUB ĐƯỢC CHỌN:
+        pref_clean = (preferred_lang or '').strip().lower()
+        is_explicit_pref = pref_clean not in ('', 'auto', 'all')
+        if is_explicit_pref:
+            target_lang = pref_clean
         else:
             target_lang = detect_video_language(raw_title)
+            # Nếu tiêu đề tạm trả về tiếng Anh (VD do cache/extension) nhưng video gốc có track ASR tiếng Nhật/Hàn -> đồng bộ về đúng ngôn ngữ gốc
+            if target_lang == 'en' and subs:
+                has_en_asr = any(s.get('is_auto') and s.get('code', '').lower().startswith('en') for s in subs)
+                if not has_en_asr:
+                    for code_prefix in ('ja', 'ko'):
+                        if any(s.get('is_auto') and s.get('code', '').lower().startswith(code_prefix) for s in subs):
+                            target_lang = code_prefix
+                            break
 
-        subs = info.get('subtitles', [])
+        # Đảm bảo tiêu đề video mang đúng ngôn ngữ của sub sẽ tải (lấy tiêu đề bản địa hóa từ YouTube hoặc dịch khi cần)
+        raw_title = resolve_localized_title(
+            video_id,
+            raw_title,
+            target_lang,
+            allow_translate=(is_explicit_pref or target_lang in ('ja', 'ko'))
+        )
+        info['title'] = raw_title
+        clean_name = sanitize_filename(raw_title)
 
         # 2. XÂY DỰNG DANH SÁCH PHỤ ĐỀ ƯU TIÊN THEO ĐÚNG NGÔN NGỮ CỦA VIDEO:
         # Lưu ý: Nếu subs/candidate_subs tạm thời rỗng (VD do VPN chặn bước quét đầu),
@@ -1756,11 +2032,13 @@ class YouTubeTool:
 
         sub_name = successful_sub.get('name') if (successful_sub and has_srt) else 'Không có Sub'
         sub_code = successful_sub.get('code') if (successful_sub and has_srt) else ''
+        final_raw_title = info.get('title') or raw_title
+        final_clean_name = sanitize_filename(final_raw_title)
 
         return {
             'video_id': video_id,
-            'original_title': raw_title,
-            'clean_title': clean_name,
+            'original_title': final_raw_title,
+            'clean_title': final_clean_name,
             'folder': target_folder,
             'saved_files': [os.path.basename(f) for f in saved_files],
             'sub_lang': sub_name,
