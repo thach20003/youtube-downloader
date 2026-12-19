@@ -1,6 +1,7 @@
 import os
 import sys
 import json
+import py_compile
 import socket
 import shutil
 import subprocess
@@ -118,6 +119,17 @@ def main():
     print("\n[2/5] Dang dong goi app_gui.py thanh file YouTubeDownloader.exe...")
     print("      (Qua trinh nay mat khoang 30 giay - 1 phut, xin vui long cho...)")
 
+    for src_name in ("app_gui.py", "downloader.py"):
+        src_p = os.path.join(base_dir, src_name)
+        if not os.path.isfile(src_p):
+            print(f"[LOI] Thieu file ma nguon bat buoc: {src_p}")
+            sys.exit(1)
+        try:
+            py_compile.compile(src_p, doraise=True)
+        except py_compile.PyCompileError as exc:
+            print(f"[LOI] File {src_name} bi loi cu phap: {exc}")
+            sys.exit(1)
+
     dist_dir = os.path.join(base_dir, "dist")
     os.makedirs(dist_dir, exist_ok=True)
     tz_vn = timezone(timedelta(hours=7))
@@ -140,6 +152,8 @@ def main():
         "--onefile",
         "--windowed",
         "--name", "YouTubeDownloader",
+        "--paths", base_dir,
+        "--hidden-import", "downloader",
         "--add-data", f"{version_meta_path}{os.pathsep}.",
         "--collect-all", "yt_dlp",
         "--copy-metadata", "yt-dlp",
