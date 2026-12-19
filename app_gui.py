@@ -287,8 +287,6 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
                 "🎯 Tự động theo video (Hàn tải Sub Hàn, Nhật tải Sub Nhật)",
                 "🇰🇷 Ưu tiên Tiếng Hàn (ko)",
                 "🇯🇵 Ưu tiên Tiếng Nhật (ja)",
-                "🇻🇳 Ưu tiên Tiếng Việt (vi)",
-                "🇺🇸 Ưu tiên Tiếng Anh (en)"
             ],
             state="readonly",
             width=38,
@@ -508,17 +506,13 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             return 8
 
     def get_preferred_lang(self) -> str:
-        """Lấy mã ngôn ngữ ưu tiên từ combobox."""
+        """Lấy mã ngôn ngữ ưu tiên từ combobox (chỉ Tiếng Hàn / Tiếng Nhật)."""
         try:
             val = self.combo_lang.get()
             if "Tiếng Hàn" in val or "(ko)" in val:
                 return "ko"
             elif "Tiếng Nhật" in val or "(ja)" in val:
                 return "ja"
-            elif "Tiếng Việt" in val or "(vi)" in val:
-                return "vi"
-            elif "Tiếng Anh" in val or "(en)" in val:
-                return "en"
         except Exception:
             pass
         return "auto"

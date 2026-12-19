@@ -798,6 +798,7 @@ def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> T
                 'X-YouTube-Client-Version': '2.0'
             }),
             {
+
                 "context": {
                     "client": {
                         "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -1056,7 +1057,6 @@ def iter_innertube_mobile_track_batches(video_id: str, lang_hint: Optional[str] 
         except Exception:
             continue
     return batches
-
 
 
 def get_caption_tracks_innertube_mobile(video_id: str, lang_hint: Optional[str] = None) -> List[Dict]:
@@ -1599,6 +1599,7 @@ class YouTubeTool:
 
                     def pick_fmt(formats):
                         for ext in ('vtt', 'srv1', 'ttml', 'json3'):
+
                             found = next((f for f in formats if f.get('ext') == ext and f.get('url')), None)
                             if found:
                                 return found
@@ -1992,14 +1993,22 @@ class YouTubeTool:
             target_lang = pref_clean
         else:
             target_lang = detect_video_language(raw_title)
-            # Nếu tiêu đề tạm trả về tiếng Anh (VD do cache/extension) nhưng video gốc có track ASR tiếng Nhật/Hàn -> đồng bộ về đúng ngôn ngữ gốc
-            if target_lang == 'en' and subs:
-                has_en_asr = any(s.get('is_auto') and s.get('code', '').lower().startswith('en') for s in subs)
-                if not has_en_asr:
+            # Chỉ giữ Tiếng Nhật (ja) và Tiếng Hàn (ko): nếu tiêu đề là tiếng Anh/Việt, tự ưu tiên lấy sub Nhật/Hàn nếu có
+            if target_lang not in ('ko', 'ja') and subs:
+                picked = None
+                for code_prefix in ('ja', 'ko'):
+                    if any(not s.get('is_auto') and s.get('code', '').lower().startswith(code_prefix) for s in subs):
+                        picked = code_prefix
+                        break
+                if not picked:
                     for code_prefix in ('ja', 'ko'):
-                        if any(s.get('is_auto') and s.get('code', '').lower().startswith(code_prefix) for s in subs):
-                            target_lang = code_prefix
+                        if any(s.get('code', '').lower().startswith(code_prefix) for s in subs):
+                            picked = code_prefix
                             break
+                if picked:
+                    target_lang = picked
+                elif require_both:
+                    raise RuntimeError("Video không có phụ đề Tiếng Nhật (ja) hoặc Tiếng Hàn (ko)")
 
         # Đảm bảo tiêu đề video mang đúng ngôn ngữ của sub sẽ tải (lấy tiêu đề bản địa hóa từ YouTube hoặc dịch khi cần)
         raw_title = resolve_localized_title(
