@@ -28,6 +28,10 @@ except ImportError:
 # HTTP Connection Pool theo từng Thread (An toàn đa luồng & Tốc độ cao)
 # ==============================================================================
 _thread_local = threading.local()
+_keys_lock = threading.Lock()
+_innertube_keys_cache: Dict[str, Optional[str]] = {"api_key": None, "visitor_data": None}
+_innertube_keys_ts: float = 0.0
+_KEYS_CACHE_TTL: float = 600.0
 
 def reset_session():
     """Đặt lại HTTP session của thread hiện tại (hữu ích khi VPN/Proxy vừa đổi IP hoặc rớt kết nối)."""
@@ -48,9 +52,9 @@ def get_session():
     if sess is None:
         sess = requests.Session()
         adapter = requests.adapters.HTTPAdapter(
-            pool_connections=32,
-            pool_maxsize=32,
-            max_retries=2
+            pool_connections=64,
+            pool_maxsize=64,
+            max_retries=1
         )
         sess.mount('https://', adapter)
         sess.mount('http://', adapter)
@@ -341,8 +345,8 @@ def _apply_consent_cookies(session):
         session.cookies.set('SOCS', 'CAISNQgDEitib3FfaWRlbnRpdHlmcm9udGVuZHVpc2VydmVyXzIwMjMwODI5LjA3X3AxGgJlbiACGgYIgJnPpwY', domain=dom)
 
 
-def fetch_url(url: str, timeout: int = 10, custom_headers: Optional[Dict] = None) -> bytes:
-    """Tải nội dung nhị phân từ URL qua connection pool, có tự động retry khi VPN bị 429/timeout/consent."""
+def fetch_url(url: str, timeout: int = 7, custom_headers: Optional[Dict] = None) -> bytes:
+    """Tải nội dung nhị phân từ URL qua connection pool, fail-fast với 404/403 và tự động retry khi VPN bị 429/timeout."""
     headers = _default_web_headers(custom_headers)
 
     if requests:
@@ -352,7 +356,7 @@ def fetch_url(url: str, timeout: int = 10, custom_headers: Optional[Dict] = None
             try:
                 resp = session.get(url, headers=headers, timeout=timeout)
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep((1.2 * (attempt + 1)) + random.uniform(0.1, 0.5))
+                    time.sleep((0.45 * (attempt + 1)) + random.uniform(0.05, 0.2))
                     continue
                 # Nếu VPN IP ở Châu Âu bị chuyển sang consent.youtube.com thì nạp thêm cookie SOCS và thử lại
                 if ('consent.youtube.com' in (resp.url or '').lower() or b'consent.youtube.com' in resp.content[:4096]) and attempt < 2:
@@ -360,11 +364,13 @@ def fetch_url(url: str, timeout: int = 10, custom_headers: Optional[Dict] = None
                     continue
                 resp.raise_for_status()
                 return resp.content
+            except requests.exceptions.HTTPError:
+                raise
             except requests.exceptions.RequestException as exc:
                 last_exc = exc
                 reset_session()
                 if attempt < 2:
-                    time.sleep(0.7 * (attempt + 1))
+                    time.sleep(0.35 * (attempt + 1))
                     continue
         if last_exc:
             raise last_exc
@@ -665,34 +671,54 @@ def _extract_keys_from_html(raw_html: str) -> Tuple[Optional[str], Optional[str]
 
 
 def _fetch_innertube_keys(video_id: str) -> Tuple[Optional[str], Optional[str]]:
-    """Lấy INNERTUBE_API_KEY và visitorData từ watch / embed / sw.js_data (chống lỗi khi bật VPN)."""
-    api_key = None
-    visitor_data = None
-    for page_url in (
-        f"https://www.youtube.com/watch?v={video_id}",
-        f"https://www.youtube.com/embed/{video_id}",
-    ):
-        try:
-            raw_html = fetch_url(page_url, timeout=10).decode('utf-8', errors='ignore')
-            k, v = _extract_keys_from_html(raw_html)
-            api_key = api_key or k
-            visitor_data = visitor_data or v
-            if api_key and visitor_data:
-                return api_key, visitor_data
-        except Exception:
-            continue
+    """Lấy & cache toàn cục INNERTUBE_API_KEY và visitorData (tiết kiệm 1-2s HTML fetch cho mỗi video)."""
+    global _innertube_keys_ts
+    now = time.time()
+    cached_k = _innertube_keys_cache.get("api_key")
+    cached_v = _innertube_keys_cache.get("visitor_data")
+    if cached_k and cached_v and (now - _innertube_keys_ts) < _KEYS_CACHE_TTL:
+        return cached_k, cached_v
 
-    if not visitor_data:
-        try:
-            sw_raw = fetch_url("https://www.youtube.com/sw.js_data", timeout=8).decode('utf-8', errors='ignore')
-            sw_clean = re.sub(r"^\)\]\}'\s*", '', sw_raw)
-            vis_m = re.search(r'(Cg[a-zA-Z0-9_%-]{16,})', sw_clean)
-            if vis_m:
-                visitor_data = vis_m.group(1)
-        except Exception:
-            pass
+    with _keys_lock:
+        now = time.time()
+        cached_k = _innertube_keys_cache.get("api_key")
+        cached_v = _innertube_keys_cache.get("visitor_data")
+        if cached_k and cached_v and (now - _innertube_keys_ts) < _KEYS_CACHE_TTL:
+            return cached_k, cached_v
 
-    return api_key, visitor_data
+        api_key = cached_k
+        visitor_data = cached_v
+        # Ưu tiên /embed (nhẹ hơn /watch ~10 lần) trước, sau đó mới tới /watch nếu cần
+        for page_url in (
+            f"https://www.youtube.com/embed/{video_id}",
+            f"https://www.youtube.com/watch?v={video_id}",
+        ):
+            try:
+                raw_html = fetch_url(page_url, timeout=6).decode('utf-8', errors='ignore')
+                k, v = _extract_keys_from_html(raw_html)
+                api_key = api_key or k
+                visitor_data = visitor_data or v
+                if api_key and visitor_data:
+                    break
+            except Exception:
+                continue
+
+        if not visitor_data:
+            try:
+                sw_raw = fetch_url("https://www.youtube.com/sw.js_data", timeout=5).decode('utf-8', errors='ignore')
+                sw_clean = re.sub(r"^\)\]\}'\s*", '', sw_raw)
+                vis_m = re.search(r'(Cg[a-zA-Z0-9_%-]{16,})', sw_clean)
+                if vis_m:
+                    visitor_data = vis_m.group(1)
+            except Exception:
+                pass
+
+        if api_key or visitor_data:
+            _innertube_keys_cache["api_key"] = api_key
+            _innertube_keys_cache["visitor_data"] = visitor_data
+            _innertube_keys_ts = time.time()
+
+        return api_key, visitor_data
 
 
 def _gl_for_lang(lang_hint: Optional[str]) -> Optional[str]:
@@ -737,35 +763,6 @@ def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> T
     configs = [
         (
             add_visitor({
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-                'Referer': f'https://www.youtube.com/embed/{video_id}',
-                'Origin': 'https://www.youtube.com',
-                'Content-Type': 'application/json',
-                'X-YouTube-Client-Name': '56',
-                'X-YouTube-Client-Version': '1.20260101.01.00'
-            }),
-            {
-                "context": {
-                    "client": {
-                        "clientName": "WEB_EMBEDDED_PLAYER",
-                        "clientVersion": "1.20260101.01.00",
-                        **locale_fields
-                    },
-                    "thirdParty": {
-                        "embedUrl": f"https://www.youtube.com/embed/{video_id}"
-                    }
-                },
-                "videoId": video_id,
-                "playbackContext": {
-                    "contentPlaybackContext": {
-                        "html5Preference": "HTML5_PREF_WANTS"
-                    }
-                }
-            },
-            None
-        ),
-        (
-            add_visitor({
                 'Content-Type': 'application/json',
                 'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
                 'X-YouTube-Client-Name': '28',
@@ -791,6 +788,36 @@ def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> T
         (
             add_visitor({
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': f'https://www.youtube.com/embed/{video_id}',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '56',
+                'X-YouTube-Client-Version': '1.20260101.01.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "WEB_EMBEDDED_PLAYER",
+
+                        "clientVersion": "1.20260101.01.00",
+                        **locale_fields
+                    },
+                    "thirdParty": {
+                        "embedUrl": f"https://www.youtube.com/embed/{video_id}"
+                    }
+                },
+                "videoId": video_id,
+                "playbackContext": {
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS"
+                    }
+                }
+            },
+            None
+        ),
+        (
+            add_visitor({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
                 'Referer': 'https://www.youtube.com/tv',
                 'Origin': 'https://www.youtube.com',
                 'Content-Type': 'application/json',
@@ -798,7 +825,6 @@ def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> T
                 'X-YouTube-Client-Version': '2.0'
             }),
             {
-
                 "context": {
                     "client": {
                         "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -843,7 +869,7 @@ def get_info_from_innertube(video_id: str, lang_hint: Optional[str] = None) -> T
 
     for headers, payload, track_headers in configs:
         try:
-            data = post_json(api_url, payload, headers, timeout=8)
+            data = post_json(api_url, payload, headers, timeout=6)
             if not data:
                 continue
 
@@ -1159,7 +1185,7 @@ def fetch_localized_youtube_title(video_id: str, target_lang: str) -> Optional[s
 
     for hdrs, payload in candidates:
         try:
-            data = post_json(api_url, payload, hdrs, timeout=7)
+            data = post_json(api_url, payload, hdrs, timeout=5)
             if not data:
                 continue
             t = (data.get('videoDetails') or {}).get('title')
@@ -1170,18 +1196,19 @@ def fetch_localized_youtube_title(video_id: str, target_lang: str) -> Optional[s
         except Exception:
             continue
 
-    try:
-        watch_h = {'Accept-Language': accept_lang} if accept_lang else None
-        raw_html = fetch_url(f"https://www.youtube.com/watch?v={video_id}&hl={loc['hl']}", timeout=8, custom_headers=watch_h).decode('utf-8', errors='ignore')
-        t_m = re.search(r'<title>(.*?)</title>', raw_html)
-        if t_m:
-            t_clean = re.sub(r'\s*-\s*YouTube$', '', html.unescape(t_m.group(1))).strip()
-            if t_clean and 'before you continue' not in t_clean.lower():
-                if title_matches_lang(t_clean, target_lang):
-                    return t_clean
-                fallback_title = fallback_title or t_clean
-    except Exception:
-        pass
+    if not fallback_title:
+        try:
+            watch_h = {'Accept-Language': accept_lang} if accept_lang else None
+            raw_html = fetch_url(f"https://www.youtube.com/watch?v={video_id}&hl={loc['hl']}", timeout=6, custom_headers=watch_h).decode('utf-8', errors='ignore')
+            t_m = re.search(r'<title>(.*?)</title>', raw_html)
+            if t_m:
+                t_clean = re.sub(r'\s*-\s*YouTube$', '', html.unescape(t_m.group(1))).strip()
+                if t_clean and 'before you continue' not in t_clean.lower():
+                    if title_matches_lang(t_clean, target_lang):
+                        return t_clean
+                    fallback_title = fallback_title or t_clean
+        except Exception:
+            pass
 
     return fallback_title
 
@@ -1552,13 +1579,12 @@ class YouTubeTool:
                 {'extractor_args': {'youtube': {'player_client': ['android_vr']}}},
             ]
         configs: List[Dict] = [
-            {},
             {'extractor_args': {'youtube': {'player_client': ['android_vr']}}},
-            {'extractor_args': {'youtube': {'player_client': ['tv', 'tv_simply', 'web_embedded']}}},
+            {'extractor_args': {'youtube': {'player_client': ['tv_simply', 'web_embedded']}}},
             {'extractor_args': {'youtube': {'player_client': ['ios', 'mweb']}}},
         ]
         if include_browser_cookies:
-            for browser in self._installed_browsers():
+            for browser in self._installed_browsers()[:2]:
                 configs.append({'cookiesfrombrowser': (browser,)})
         return configs
 
@@ -1573,6 +1599,808 @@ class YouTubeTool:
 
         for extra_opts in self._ytdlp_attempt_configs(quick=quick, include_browser_cookies=include_browser_cookies):
             try:
+
+                        "clientVersion": "1.20260101.01.00",
+                        **locale_fields
+                    },
+                    "thirdParty": {
+                        "embedUrl": f"https://www.youtube.com/embed/{video_id}"
+                    }
+                },
+                "videoId": video_id,
+                "playbackContext": {
+                    "contentPlaybackContext": {
+                        "html5Preference": "HTML5_PREF_WANTS"
+                    }
+                }
+            },
+            None
+        ),
+        (
+            add_visitor({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': 'https://www.youtube.com/tv',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '85',
+                'X-YouTube-Client-Version': '2.0'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                        "clientVersion": "2.0",
+                        **locale_fields
+                    },
+                    "thirdParty": {
+                        "embedUrl": "https://www.youtube.com/"
+                    }
+                },
+                "videoId": video_id
+            },
+            None
+        ),
+        (
+            add_visitor({
+                'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+                'Referer': f'https://m.youtube.com/watch?v={video_id}',
+                'Origin': 'https://m.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '2',
+                'X-YouTube-Client-Version': '2.20250312.01.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "MWEB",
+                        "clientVersion": "2.20250312.01.00",
+                        **locale_fields
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            },
+            None
+        )
+    ]
+
+    best_title = None
+    best_author = None
+
+    for headers, payload, track_headers in configs:
+        try:
+            data = post_json(api_url, payload, headers, timeout=6)
+            if not data:
+                continue
+
+            v_details = data.get('videoDetails', {})
+            best_title = best_title or v_details.get('title')
+            best_author = best_author or v_details.get('author')
+            captions_obj = data.get('captions', {}).get('playerCaptionsTracklistRenderer', {})
+            raw_tracks = captions_obj.get('captionTracks', [])
+            tracks = parse_raw_caption_tracks(raw_tracks, req_headers=track_headers) if raw_tracks else []
+            if tracks:
+                return tracks, best_title, best_author
+        except Exception:
+            continue
+
+    return [], best_title, best_author
+
+
+def get_caption_tracks_from_webpage(video_id: str, lang_hint: Optional[str] = None) -> Tuple[List[Dict], Optional[str], Optional[str]]:
+    """Cào trực tiếp HTML trang xem video https://www.youtube.com/watch?v=... theo ngôn ngữ đã chọn (không ép hl=en)."""
+    title = None
+    author = None
+    tracks = []
+
+    loc = _client_locale_fields(lang_hint)
+    hl_param = f"&hl={loc['hl']}" if loc.get('hl') else ""
+    accept_lang = _accept_lang_for(lang_hint)
+    req_h = {'Accept-Language': accept_lang} if accept_lang else None
+
+    for page_url in (
+        f"https://www.youtube.com/watch?v={video_id}{hl_param}",
+        f"https://m.youtube.com/watch?v={video_id}{hl_param}",
+    ):
+        try:
+            raw_html = fetch_url(page_url, timeout=10, custom_headers=req_h).decode('utf-8', errors='ignore')
+        except Exception:
+            continue
+
+        if 'consent.youtube.com' in raw_html and 'ytInitialPlayerResponse' not in raw_html:
+            continue
+
+        m = re.search(r'var\s+ytInitialPlayerResponse\s*=\s*({.+?});(?:var\s+|const\s+|let\s+|<\/script)', raw_html, re.DOTALL)
+        if not m:
+            m = re.search(r'ytInitialPlayerResponse\s*=\s*({.+?});', raw_html, re.DOTALL)
+
+        if m:
+            try:
+                player_data = json.loads(m.group(1))
+                video_details = player_data.get('videoDetails', {})
+                title = title or video_details.get('title')
+                author = author or video_details.get('author')
+                captions_obj = player_data.get('captions', {}).get('playerCaptionsTracklistRenderer', {})
+                raw_tracks = captions_obj.get('captionTracks', [])
+                if raw_tracks:
+                    tracks = parse_raw_caption_tracks(raw_tracks)
+            except Exception:
+                pass
+
+        if not tracks:
+            match_tracks = re.search(r'"captionTracks":\s*(\[.*?\])\s*,\s*"(?:translationLanguages|defaultAudioTrackIndex)', raw_html, re.DOTALL)
+            if match_tracks:
+                try:
+                    raw_tracks = json.loads(match_tracks.group(1))
+                    tracks = parse_raw_caption_tracks(raw_tracks)
+                except Exception:
+                    pass
+
+        if not title:
+            t_match = re.search(r'<title>(.*?)</title>', raw_html)
+            if t_match:
+                raw_title = html.unescape(t_match.group(1))
+                cleaned_t = re.sub(r'\s*-\s*YouTube$', '', raw_title).strip()
+                if cleaned_t and 'before you continue' not in cleaned_t.lower():
+                    title = cleaned_t
+
+        if tracks:
+            return tracks, title, author
+
+    return tracks, title, author
+
+
+def iter_innertube_mobile_track_batches(video_id: str, lang_hint: Optional[str] = None) -> List[List[Dict]]:
+    """
+    Trả về từng nhóm track từ các InnerTube client khác nhau (ANDROID_VR, TVHTML5, IOS, ANDROID, MWEB).
+    Giúp caller thử từng client lần lượt nếu URL timedtext của client trước bị chặn khi bật VPN.
+    """
+    api_key, visitor_data = _fetch_innertube_keys(video_id)
+    api_url = (
+        f"https://www.youtube.com/youtubei/v1/player?key={api_key}&prettyPrint=false"
+        if api_key else
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    )
+    locale_fields = _client_locale_fields(lang_hint)
+    accept_lang = _accept_lang_for(lang_hint)
+
+    def make_headers(base_h: Dict[str, str]) -> Dict[str, str]:
+        h = dict(base_h)
+        if visitor_data:
+            h['X-Goog-Visitor-Id'] = visitor_data
+        if accept_lang:
+            h['Accept-Language'] = accept_lang
+        return h
+
+    client_configs = [
+        (
+            'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+            {
+                'Content-Type': 'application/json',
+                'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+                'X-YouTube-Client-Name': '28',
+                'X-YouTube-Client-Version': '1.65.10'
+            },
+            {
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.65.10",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "androidSdkVersion": 32,
+                        **locale_fields
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        ),
+        (
+            'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+            {
+                'Content-Type': 'application/json',
+                'User-Agent': 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+                'Origin': 'https://www.youtube.com',
+                'Referer': 'https://www.youtube.com/tv',
+                'X-YouTube-Client-Name': '7',
+                'X-YouTube-Client-Version': '7.20250312.16.00'
+            },
+            {
+                "context": {
+                    "client": {
+                        "clientName": "TVHTML5",
+                        "clientVersion": "7.20250312.16.00",
+                        **locale_fields
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        ),
+        (
+            'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+            {
+                'Content-Type': 'application/json',
+                'User-Agent': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+                'X-YouTube-Client-Name': '5',
+                'X-YouTube-Client-Version': '20.10.4'
+            },
+            {
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceModel": "iPhone16,2",
+                        **locale_fields
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        ),
+        (
+            'com.google.android.youtube/20.10.38 (Linux; U; Android 14; Pixel 8 Build/AP1A.240305.019.A1) gzip',
+            {
+                'Content-Type': 'application/json',
+                'User-Agent': 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; Pixel 8 Build/AP1A.240305.019.A1) gzip',
+                'X-YouTube-Client-Name': '3',
+                'X-YouTube-Client-Version': '20.10.38'
+            },
+            {
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "androidSdkVersion": 34,
+                        **locale_fields
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        )
+    ]
+
+    batches: List[List[Dict]] = []
+    for client_ua, raw_headers, payload in client_configs:
+        req_headers = make_headers(raw_headers)
+        try:
+            data = post_json(api_url, payload, req_headers, timeout=8)
+            if not data:
+                continue
+            captions_obj = data.get('captions', {}).get('playerCaptionsTracklistRenderer', {})
+            raw_tracks = captions_obj.get('captionTracks', [])
+            if raw_tracks:
+                track_fetch_headers = {'User-Agent': client_ua, 'Referer': '', 'Origin': ''}
+                parsed = parse_raw_caption_tracks(raw_tracks, req_headers=track_fetch_headers)
+                if parsed:
+                    batches.append(parsed)
+        except Exception:
+            continue
+    return batches
+
+
+def get_caption_tracks_innertube_mobile(video_id: str, lang_hint: Optional[str] = None) -> List[Dict]:
+    """Lấy danh sách track đầu tiên từ Mobile/TV InnerTube client."""
+    batches = iter_innertube_mobile_track_batches(video_id, lang_hint=lang_hint)
+    return batches[0] if batches else []
+
+
+def fetch_localized_youtube_title(video_id: str, target_lang: str) -> Optional[str]:
+    """
+    Lấy tiêu đề video bản địa hóa từ YouTube theo đúng ngôn ngữ target_lang (vd: ja -> tiêu đề tiếng Nhật).
+    Trả về tiêu đề đầu tiên khớp bộ chữ target_lang, hoặc tiêu đề YouTube trả về khi ép hl=target_lang.
+    """
+    loc = _client_locale_fields(target_lang)
+    if not loc:
+        return None
+    accept_lang = _accept_lang_for(target_lang)
+    api_key, visitor_data = _fetch_innertube_keys(video_id)
+    api_url = (
+        f"https://www.youtube.com/youtubei/v1/player?key={api_key}&prettyPrint=false"
+        if api_key else
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+    )
+    fallback_title = None
+
+    def make_h(extra: Dict[str, str]) -> Dict[str, str]:
+        h = dict(extra)
+        if visitor_data:
+            h['X-Goog-Visitor-Id'] = visitor_data
+        if accept_lang:
+            h['Accept-Language'] = accept_lang
+        return h
+
+    candidates = [
+        (
+            make_h({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': f'https://www.youtube.com/watch?v={video_id}',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '1',
+                'X-YouTube-Client-Version': '2.20250312.00.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20250312.00.00",
+                        **loc
+                    }
+                },
+                "videoId": video_id
+            }
+        ),
+        (
+            make_h({
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+                'Referer': f'https://www.youtube.com/embed/{video_id}',
+                'Origin': 'https://www.youtube.com',
+                'Content-Type': 'application/json',
+                'X-YouTube-Client-Name': '56',
+                'X-YouTube-Client-Version': '1.20260101.01.00'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "WEB_EMBEDDED_PLAYER",
+                        "clientVersion": "1.20260101.01.00",
+                        **loc
+                    },
+                    "thirdParty": {"embedUrl": f"https://www.youtube.com/embed/{video_id}"}
+                },
+                "videoId": video_id
+            }
+        ),
+        (
+            make_h({
+                'Content-Type': 'application/json',
+                'User-Agent': 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+                'X-YouTube-Client-Name': '28',
+                'X-YouTube-Client-Version': '1.65.10'
+            }),
+            {
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID_VR",
+                        "clientVersion": "1.65.10",
+                        "deviceMake": "Oculus",
+                        "deviceModel": "Quest 3",
+                        "androidSdkVersion": 32,
+                        **loc
+                    }
+                },
+                "videoId": video_id,
+                "contentCheckOk": True,
+                "racyCheckOk": True
+            }
+        )
+    ]
+
+    for hdrs, payload in candidates:
+        try:
+            data = post_json(api_url, payload, hdrs, timeout=5)
+            if not data:
+                continue
+            t = (data.get('videoDetails') or {}).get('title')
+            if t:
+                if title_matches_lang(t, target_lang):
+                    return t
+                fallback_title = fallback_title or t
+        except Exception:
+            continue
+
+    if not fallback_title:
+        try:
+            watch_h = {'Accept-Language': accept_lang} if accept_lang else None
+            raw_html = fetch_url(f"https://www.youtube.com/watch?v={video_id}&hl={loc['hl']}", timeout=6, custom_headers=watch_h).decode('utf-8', errors='ignore')
+            t_m = re.search(r'<title>(.*?)</title>', raw_html)
+            if t_m:
+                t_clean = re.sub(r'\s*-\s*YouTube$', '', html.unescape(t_m.group(1))).strip()
+                if t_clean and 'before you continue' not in t_clean.lower():
+                    if title_matches_lang(t_clean, target_lang):
+                        return t_clean
+                    fallback_title = fallback_title or t_clean
+        except Exception:
+            pass
+
+    return fallback_title
+
+
+def translate_title_to_lang(title: str, target_lang: str) -> Optional[str]:
+    """Dịch tiêu đề sang ngôn ngữ mục tiêu khi video trên YouTube chỉ có tiêu đề ngôn ngữ khác."""
+    if not title or not target_lang:
+        return None
+    code = target_lang.lower().split('-')[0].split('_')[0]
+    tl_map = {'ko': 'ko', 'ja': 'ja', 'vi': 'vi', 'en': 'en', 'zh': 'zh-CN'}
+    tl = tl_map.get(code)
+    if not tl:
+        return None
+    try:
+        q = urllib.parse.quote(title)
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={q}"
+        raw = fetch_url(url, timeout=6, custom_headers={'Referer': '', 'Origin': '', 'Accept-Language': None})
+        data = json.loads(raw.decode('utf-8', errors='ignore'))
+        if isinstance(data, list) and data and isinstance(data[0], list):
+            translated = "".join(seg[0] for seg in data[0] if isinstance(seg, list) and seg and seg[0])
+            translated = re.sub(r'\s+', ' ', translated).strip()
+            if translated:
+                return translated
+    except Exception:
+        pass
+    return None
+
+
+def resolve_localized_title(video_id: str, current_title: str, target_lang: str, allow_translate: bool = False) -> str:
+    """
+    Đảm bảo tiêu đề video khớp đúng ngôn ngữ phụ đề được chọn:
+    1. Nếu current_title đã đúng ngôn ngữ target_lang -> giữ nguyên ngay.
+    2. Hỏi lại YouTube với hl=target_lang (lấy tiêu đề bản địa hóa chính thức của YouTube).
+    3. Nếu YouTube chỉ có tiêu đề tiếng khác và allow_translate=True -> dịch tiêu đề sang target_lang.
+    """
+    code = (target_lang or "").lower().split('-')[0].split('_')[0]
+    if code not in ('ko', 'ja', 'vi', 'en', 'zh'):
+        return current_title
+    if current_title and not current_title.startswith("YouTube Video") and title_matches_lang(current_title, code):
+        return current_title
+
+    yt_loc = fetch_localized_youtube_title(video_id, code)
+    if yt_loc and title_matches_lang(yt_loc, code):
+        return yt_loc
+
+    base_title = yt_loc or current_title
+    if allow_translate and base_title and not base_title.startswith("YouTube Video"):
+        cleaned = clean_video_title(base_title)
+        translated = translate_title_to_lang(cleaned, code)
+        if translated:
+            return translated
+    return base_title
+
+
+def get_transcript_innertube_srt(video_id: str, target_lang: str = "auto", require_both: bool = True) -> Tuple[str, Optional[Dict]]:
+    """
+    Cứu cánh qua InnerTube `/youtubei/v1/get_transcript`:
+    Lấy trực tiếp nội dung phụ đề từ JSON transcript của YouTube mà không cần gọi `/api/timedtext`
+    (hữu ích khi VPN/Fake IP bị YouTube chặn PO Token hoặc 429 ở endpoint timedtext).
+    """
+    try:
+        api_key, visitor_data = _fetch_innertube_keys(video_id)
+        web_headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            'Origin': 'https://www.youtube.com',
+            'Referer': f'https://www.youtube.com/watch?v={video_id}',
+            'Content-Type': 'application/json',
+            'X-YouTube-Client-Name': '1',
+            'X-YouTube-Client-Version': '2.20250312.00.00'
+        }
+        if visitor_data:
+            web_headers['X-Goog-Visitor-Id'] = visitor_data
+
+        gl_c = _gl_for_lang(target_lang)
+        next_client = {
+            "clientName": "WEB",
+            "clientVersion": "2.20250312.00.00",
+            "hl": "en",
+        }
+        if gl_c:
+            next_client["gl"] = gl_c
+
+        next_url = f"https://www.youtube.com/youtubei/v1/next?key={api_key}&prettyPrint=false" if api_key else "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+        next_payload = {
+            "context": {
+                "client": next_client
+            },
+            "videoId": video_id
+        }
+        next_data = post_json(next_url, next_payload, web_headers, timeout=10)
+        if not next_data:
+            return "", None
+
+        m_params = re.search(r'"getTranscriptEndpoint"\s*:\s*\{\s*"params"\s*:\s*"([^"]+)"', json.dumps(next_data))
+        if not m_params:
+            return "", None
+
+        transcript_url = f"https://www.youtube.com/youtubei/v1/get_transcript?key={api_key}&prettyPrint=false" if api_key else "https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false"
+
+        def fetch_transcript_json(params_token: str) -> Optional[Dict]:
+            payload = {
+                "context": {
+                    "client": dict(next_client)
+                },
+                "params": params_token
+            }
+            return post_json(transcript_url, payload, web_headers, timeout=10)
+
+        t_data = fetch_transcript_json(m_params.group(1))
+        if not t_data:
+            return "", None
+
+        def collect_menu_and_segments(obj, menu_out: List[Dict], segs_out: List[Dict]):
+            if isinstance(obj, dict):
+                if 'transcriptSegmentRenderer' in obj:
+                    segs_out.append(obj['transcriptSegmentRenderer'])
+                if 'sortFilterSubMenuRenderer' in obj:
+                    for it in obj['sortFilterSubMenuRenderer'].get('subMenuItems', []) or []:
+                        if isinstance(it, dict) and 'title' in it:
+                            menu_out.append(it)
+                for v in obj.values():
+                    collect_menu_and_segments(v, menu_out, segs_out)
+            elif isinstance(obj, list):
+                for item in obj:
+                    collect_menu_and_segments(item, menu_out, segs_out)
+
+        menu_items: List[Dict] = []
+        segments: List[Dict] = []
+        collect_menu_and_segments(t_data, menu_items, segments)
+
+        lang_keywords = {
+            'ko': ('korean', '한국어'),
+            'ja': ('japanese', '日本語'),
+            'vi': ('vietnamese', 'tiếng việt'),
+            'en': ('english',),
+            'zh': ('chinese', '中文', '漢語', '汉语'),
+        }
+
+        chosen_title = ""
+        eff_lang = (target_lang or '').lower()
+        if menu_items and eff_lang and eff_lang not in ('auto', 'all'):
+            kws = lang_keywords.get(eff_lang, (eff_lang,))
+            matched_items = [
+                it for it in menu_items
+                if any(kw in (it.get('title') or '').lower() for kw in kws)
+            ]
+            # Ưu tiên bản thủ công (không có chữ auto-generated)
+            matched_items.sort(key=lambda it: 1 if 'auto' in (it.get('title') or '').lower() else 0)
+            if matched_items:
+                best_item = matched_items[0]
+                chosen_title = best_item.get('title') or eff_lang
+                if not best_item.get('selected'):
+                    cont = (best_item.get('continuation') or {}).get('reloadContinuationData', {}).get('continuation')
+                    if cont:
+                        t_data2 = fetch_transcript_json(cont)
+                        if t_data2:
+                            segments2: List[Dict] = []
+                            collect_menu_and_segments(t_data2, [], segments2)
+                            if segments2:
+                                segments = segments2
+            elif require_both:
+                return "", None
+
+        if not segments:
+            return "", None
+
+        def fmt_ms(ms_val: int) -> str:
+            if ms_val < 0:
+                ms_val = 0
+            s, ms = divmod(ms_val, 1000)
+            m, s = divmod(s, 60)
+            h, m = divmod(m, 60)
+            return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+        cues = []
+        idx = 1
+        for seg in segments:
+            try:
+                start_ms = int(seg.get('startMs', 0))
+                end_ms = int(seg.get('endMs', start_ms + 2000))
+                if end_ms <= start_ms:
+                    end_ms = start_ms + 2000
+                snip = seg.get('snippet', {})
+                text = snip.get('simpleText') or "".join(r.get('text', '') for r in (snip.get('runs') or []))
+                text = html.unescape(html.unescape(text)).strip()
+                text = re.sub(r'[ \t]+', ' ', text)
+                if text:
+                    cues.append(f"{idx}\n{fmt_ms(start_ms)} --> {fmt_ms(end_ms)}\n{text}")
+                    idx += 1
+            except Exception:
+                continue
+
+        if cues:
+            srt_str = "\n\n".join(cues) + "\n"
+            code = eff_lang if (eff_lang and eff_lang not in ('auto', 'all')) else 'sub'
+            return srt_str, {'code': code, 'name': chosen_title or f"{code} (Transcript)", 'is_auto': 'auto' in chosen_title.lower()}
+    except Exception:
+        pass
+    return "", None
+
+
+def get_caption_tracks_timedtext_endpoint(video_id: str) -> List[Dict]:
+    """Fallback qua endpoint cổ điển: https://www.youtube.com/api/timedtext?type=list&v=..."""
+    list_url = f"https://www.youtube.com/api/timedtext?type=list&v={video_id}"
+    try:
+        content = fetch_url(list_url, timeout=5).decode('utf-8', errors='ignore')
+        if not content or '<track' not in content:
+            return []
+            
+        root = ET.fromstring(content)
+        tracks = []
+        for tr in root.findall('.//track'):
+            lang_code = tr.attrib.get('lang_code')
+            if not lang_code:
+                continue
+            name = tr.attrib.get('name') or tr.attrib.get('lang_original') or lang_code
+            base_url = f"https://www.youtube.com/api/timedtext?v={video_id}&lang={lang_code}"
+            if tr.attrib.get('name'):
+                base_url += f"&name={urllib.parse.quote(tr.attrib['name'])}"
+            tracks.append({
+                'code': lang_code,
+                'name': name,
+                'is_auto': False,
+                'url': base_url,
+                'ext': 'srv1'
+            })
+        return tracks
+    except Exception:
+        return []
+
+
+class YouTubeTool:
+    def __init__(self):
+        pass
+
+    def get_info(
+        self,
+        url: str,
+        custom_caption_tracks: Optional[List[Dict]] = None,
+        initial_title: Optional[str] = None,
+        preferred_lang: Optional[str] = None
+    ) -> Dict:
+        """
+        Lấy thông tin video, thumbnail và danh sách phụ đề có sẵn SIÊU TỐC.
+        Tôn trọng preferred_lang (hoặc IP VPN/ngôn ngữ gốc khi để 'auto') để không bị ép về tiêu đề tiếng Anh.
+        """
+        video_id = extract_video_id(url)
+        if not video_id:
+            raise ValueError("Đường link YouTube không hợp lệ!")
+
+        pref_clean = (preferred_lang or "").strip().lower()
+        explicit_pref = pref_clean if pref_clean not in ("", "auto", "all") else None
+
+        info_result = {
+            'id': video_id,
+            'title': initial_title or f"YouTube Video {video_id}",
+            'author': "Unknown",
+            'thumbnail_url': f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
+            'subtitles': []
+        }
+
+        subs_list: List[Dict] = []
+
+        # 1. Nếu có caption_tracks gửi trực tiếp từ Extension trên trình duyệt
+        if custom_caption_tracks:
+            subs_list.extend(parse_raw_caption_tracks(custom_caption_tracks))
+
+        # Gợi ý ngôn ngữ: ưu tiên lựa chọn người dùng -> hoặc chữ Hàn/Nhật/Việt trong tiêu đề sẵn có (KHÔNG tự ép 'en')
+        if explicit_pref:
+            lang_hint = explicit_pref
+        elif initial_title and not initial_title.startswith("YouTube Video"):
+            det = detect_video_language(initial_title)
+            lang_hint = det if det != 'en' else None
+        else:
+            lang_hint = None
+
+        need_localized_title = bool(explicit_pref and not title_matches_lang(info_result['title'], explicit_pref))
+
+        # 2. Gọi InnerTube API (~120ms, trả về cả Title + Tracks trong 1 lượt)
+        if not subs_list or info_result['title'].startswith("YouTube Video") or need_localized_title:
+            inner_tracks, inner_title, inner_author = get_info_from_innertube(video_id, lang_hint=lang_hint)
+            if inner_title and (info_result['title'].startswith("YouTube Video") or (explicit_pref and title_matches_lang(inner_title, explicit_pref))):
+                info_result['title'] = inner_title
+                if not explicit_pref:
+                    det = detect_video_language(inner_title)
+                    lang_hint = det if det != 'en' else None
+            if inner_author:
+                info_result['author'] = inner_author
+            for it in inner_tracks:
+                if not any(s['code'] == it['code'] and s['is_auto'] == it['is_auto'] for s in subs_list):
+                    subs_list.append(it)
+
+        # 3. Fallback cào HTML trang xem video nếu InnerTube chưa có
+        if not subs_list:
+            web_tracks, web_title, web_author = get_caption_tracks_from_webpage(video_id, lang_hint=lang_hint)
+            if web_title and (info_result['title'].startswith("YouTube Video") or (explicit_pref and title_matches_lang(web_title, explicit_pref))):
+                info_result['title'] = web_title
+                if not explicit_pref:
+                    det = detect_video_language(web_title)
+                    lang_hint = det if det != 'en' else None
+            if web_author and info_result['author'] == "Unknown":
+                info_result['author'] = web_author
+            for wt in web_tracks:
+                if not any(s['code'] == wt['code'] and s['is_auto'] == wt['is_auto'] for s in subs_list):
+                    subs_list.append(wt)
+
+        # 4. Fallback qua Android InnerTube
+        if not subs_list:
+            mobile_tracks = get_caption_tracks_innertube_mobile(video_id, lang_hint=lang_hint)
+            subs_list.extend(mobile_tracks)
+
+        # 5. Fallback endpoint timedtext list cổ điển
+        if not subs_list:
+            timedtext_tracks = get_caption_tracks_timedtext_endpoint(video_id)
+            subs_list.extend(timedtext_tracks)
+
+        # 6. yt-dlp (chế độ nhanh không dùng cookie trình duyệt; cookie sẽ dùng ở bước tải cứu cánh nếu bị VPN bot-check)
+        if not subs_list and yt_dlp:
+            yt_tracks, yt_title, yt_author, yt_thumb = self._get_tracks_from_ytdlp(video_id, quick=True, include_browser_cookies=False)
+            if yt_title and info_result['title'].startswith("YouTube Video"):
+                info_result['title'] = yt_title
+            if yt_author and info_result['author'] == "Unknown":
+                info_result['author'] = yt_author
+            if yt_thumb:
+                info_result['thumbnail_url'] = yt_thumb
+            for yt_t in yt_tracks:
+                if not any(s['code'] == yt_t['code'] and s['is_auto'] == yt_t['is_auto'] for s in subs_list):
+                    subs_list.append(yt_t)
+
+        # 7. Fallback oEmbed lấy Title nếu vẫn chưa có
+        if info_result['author'] == "Unknown" or info_result['title'].startswith("YouTube Video"):
+            try:
+                oembed_url = f"https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v={video_id}&format=json"
+                oembed_h = {'Accept-Language': _accept_lang_for(lang_hint)} if _accept_lang_for(lang_hint) else None
+                content = fetch_url(oembed_url, timeout=5, custom_headers=oembed_h)
+                data = json.loads(content.decode('utf-8'))
+                if info_result['title'].startswith("YouTube Video"):
+                    info_result['title'] = data.get('title', info_result['title'])
+                if info_result['author'] == "Unknown":
+                    info_result['author'] = data.get('author_name', info_result['author'])
+            except Exception:
+                pass
+
+        # Sắp xếp tự nhiên: Thủ công lên trước, tự động theo sau (KHÔNG thiên vị cứng bất kỳ thứ tiếng nào)
+        subs_list.sort(key=lambda s: (1 if s.get('is_auto') else 0, s.get('code', '')))
+        info_result['subtitles'] = subs_list
+        info_result['clean_title'] = clean_video_title(info_result['title'])
+        return info_result
+
+    def _installed_browsers(self) -> List[str]:
+        """Kiểm tra nhanh các trình duyệt đã cài trên máy (tránh mất thời gian thử cookie trình duyệt không tồn tại)."""
+        local_app = os.environ.get('LOCALAPPDATA', '')
+        roaming_app = os.environ.get('APPDATA', '')
+        checks = [
+            ('edge', os.path.join(local_app, 'Microsoft', 'Edge', 'User Data')),
+            ('chrome', os.path.join(local_app, 'Google', 'Chrome', 'User Data')),
+            ('firefox', os.path.join(roaming_app, 'Mozilla', 'Firefox', 'Profiles')),
+            ('brave', os.path.join(local_app, 'BraveSoftware', 'Brave-Browser', 'User Data')),
+        ]
+        found = [name for name, p in checks if p and os.path.exists(p)]
+        return found or ['edge', 'chrome', 'firefox']
+
+    def _ytdlp_attempt_configs(self, quick: bool = False, include_browser_cookies: bool = False) -> List[Dict]:
+        """Danh sách cấu hình yt-dlp tối ưu theo thứ tự: không cookie -> các client chống chặn VPN -> cookie trình duyệt."""
+        if quick:
+            return [
+                {},
+                {'extractor_args': {'youtube': {'player_client': ['android_vr']}}},
+            ]
+        configs: List[Dict] = [
+            {'extractor_args': {'youtube': {'player_client': ['android_vr']}}},
+            {'extractor_args': {'youtube': {'player_client': ['tv_simply', 'web_embedded']}}},
+            {'extractor_args': {'youtube': {'player_client': ['ios', 'mweb']}}},
+        ]
+        if include_browser_cookies:
+            for browser in self._installed_browsers()[:2]:
+                configs.append({'cookiesfrombrowser': (browser,)})
+        return configs
+
+    def _get_tracks_from_ytdlp(self, video_id: str, quick: bool = False, include_browser_cookies: bool = False) -> Tuple[List[Dict], Optional[str], Optional[str], Optional[str]]:
+        """Lấy danh sách track phụ đề từ yt-dlp (hỗ trợ cả VPN/Fake IP qua đa client & cookie trình duyệt)."""
+        tracks: List[Dict] = []
+        title = None
+        author = None
+        thumb = None
+        if not yt_dlp:
+            return tracks, title, author, thumb
+
+        for extra_opts in self._ytdlp_attempt_configs(quick=quick, include_browser_cookies=include_browser_cookies):
+            try:
+
                 ydl_opts = {
                     'skip_download': True,
                     'quiet': True,
@@ -1581,9 +2409,9 @@ class YouTubeTool:
                     'ignore_no_formats_error': True,
                     'allow_unplayable_formats': True,
                     'check_formats': False,
-                    'socket_timeout': 15,
-                    'retries': 3,
-                    'extractor_retries': 3,
+                    'socket_timeout': 8,
+                    'retries': 1,
+                    'extractor_retries': 1,
                     'writesubtitles': True,
                     'writeautomaticsub': True,
                     'subtitleslangs': ['all'],
@@ -1599,7 +2427,6 @@ class YouTubeTool:
 
                     def pick_fmt(formats):
                         for ext in ('vtt', 'srv1', 'ttml', 'json3'):
-
                             found = next((f for f in formats if f.get('ext') == ext and f.get('url')), None)
                             if found:
                                 return found
@@ -1679,10 +2506,9 @@ class YouTubeTool:
                         'ignore_no_formats_error': True,
                         'allow_unplayable_formats': True,
                         'check_formats': False,
-                        'socket_timeout': 15,
-                        'retries': 3,
-                        'extractor_retries': 3,
-                        'sleep_interval_subtitles': 1,
+                        'socket_timeout': 8,
+                        'retries': 1,
+                        'extractor_retries': 1,
                         'writesubtitles': True,
                         'writeautomaticsub': True,
                         'subtitleslangs': sub_langs,
@@ -1757,35 +2583,38 @@ class YouTubeTool:
 
         return candidate_subs
 
+    def _fetch_thumbnail_bytes(self, video_id: str) -> bytes:
+        """Tải ảnh thumbnail chất lượng cao nhất vào bộ nhớ (fail-fast với 404)."""
+        candidates = [
+            f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/sddefault.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
+            f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+        ]
+
+        for thumb_url in candidates:
+            try:
+                data = fetch_url(thumb_url, timeout=5)
+                if len(data) > 2000:
+                    return data
+            except Exception:
+                continue
+
+        raise RuntimeError("Không thể tải ảnh Thumbnail của video này!")
+
     def download_thumbnail(self, video_id: str, output_dir: str, filename_base: str = None) -> str:
         """Tải ảnh thumbnail chất lượng cao nhất siêu nhanh."""
+        data = self._fetch_thumbnail_bytes(video_id)
         os.makedirs(output_dir, exist_ok=True)
         if not filename_base:
             filename_base = video_id
 
         safe_name = sanitize_filename(filename_base)
         out_path = os.path.join(output_dir, f"{safe_name}.jpg")
-
-        candidates = [
-            f"https://img.youtube.com/vi/{video_id}/maxresdefault.jpg",
-            f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
-            f"https://img.youtube.com/vi/{video_id}/sddefault.jpg",
-            f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg",
-            f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
-            f"https://img.youtube.com/vi/{video_id}/mqdefault.jpg",
-        ]
-
-        for thumb_url in candidates:
-            try:
-                data = fetch_url(thumb_url, timeout=8)
-                if len(data) > 2000:
-                    with open(out_path, "wb") as f:
-                        f.write(data)
-                    return out_path
-            except Exception:
-                continue
-
-        raise RuntimeError("Không thể tải ảnh Thumbnail của video này!")
+        with open(out_path, "wb") as f:
+            f.write(data)
+        return out_path
 
     def fetch_subtitle_srt_content(self, sub_info: Dict) -> str:
         """
@@ -1800,26 +2629,24 @@ class YouTubeTool:
         sep = '&' if '?' in clean_url else '?'
         candidate_urls = [base_url]
         for extra_u in [
-            clean_url,
             f"{clean_url}{sep}fmt=vtt",
-            f"{clean_url}{sep}fmt=json3",
             f"{clean_url}{sep}fmt=srv1",
-            f"{clean_url}{sep}fmt=srv3",
-            f"{clean_url}{sep}fmt=ttml",
+            f"{clean_url}{sep}fmt=json3",
+            clean_url,
         ]:
             if extra_u not in candidate_urls:
                 candidate_urls.append(extra_u)
 
         custom_h = sub_info.get('headers')
         header_variants = [custom_h]
-        if custom_h is not None:
+        if custom_h and (custom_h.get('Referer') or custom_h.get('Origin')):
             header_variants.append({'Referer': '', 'Origin': ''})
 
         last_error = "Không tải được phụ đề"
         for hdr_opt in header_variants:
             for candidate_url in candidate_urls:
                 try:
-                    raw_bytes = fetch_url(candidate_url, timeout=10, custom_headers=hdr_opt)
+                    raw_bytes = fetch_url(candidate_url, timeout=6, custom_headers=hdr_opt)
                     text = raw_bytes.decode('utf-8', errors='ignore').strip()
                     srt_content = self._parse_subtitle_text_to_srt(text)
                     if srt_content:
@@ -1857,12 +2684,25 @@ class YouTubeTool:
     ) -> Tuple[str, List[str], List[str], Optional[Dict]]:
         """
         Tạo thư mục riêng mang tên video đã làm sạch và lưu Thumbnail + SRT.
-        Tự động cứu cánh qua Mobile InnerTube (ANDROID_VR/ANDROID/IOS) và yt-dlp nếu link Web bị chặn.
+        Tải SONG SONG ảnh Thumbnail vào RAM trong lúc tải phụ đề để tăng tốc tối đa.
         """
         video_id = video_info['id']
         title = video_info.get('title') or video_id
         safe_folder_name = sanitize_filename(title)
         eff_lang = (target_lang or detect_video_language(title)).lower()
+
+        # Bắt đầu tải ảnh Thumbnail song song vào RAM ngay lập tức
+        thumb_holder: Dict[str, Optional[bytes]] = {"data": None}
+        thumb_err_holder: Dict[str, Optional[str]] = {"err": None}
+
+        def _bg_thumb():
+            try:
+                thumb_holder["data"] = self._fetch_thumbnail_bytes(video_id)
+            except Exception as exc:
+                thumb_err_holder["err"] = str(exc)
+
+        thumb_thread = threading.Thread(target=_bg_thumb, daemon=True)
+        thumb_thread.start()
 
         if sub_info and not candidate_subs:
             candidate_subs = [sub_info]
@@ -1903,13 +2743,7 @@ class YouTubeTool:
 
         # Cứu cánh 3: Dùng yt-dlp đa client + cookie trình duyệt tải thẳng vào thư mục tạm
         if not srt_content and yt_dlp:
-            if not video_info.get('subtitles'):
-                yt_tracks, _, _, _ = self._get_tracks_from_ytdlp(video_id, quick=False, include_browser_cookies=True)
-                if yt_tracks:
-                    yt_cands = self._build_candidate_subs(yt_tracks, eff_lang, require_both)
-                    srt_content, successful_sub = try_candidates(yt_cands)
-            if not srt_content:
-                srt_content, successful_sub = self._download_subtitle_via_ytdlp(video_id, eff_lang, require_both)
+            srt_content, successful_sub = self._download_subtitle_via_ytdlp(video_id, eff_lang, require_both)
 
         if require_both and not srt_content:
             reason = f" ({sub_errors[-1][:90]})" if sub_errors else ""
@@ -1923,13 +2757,21 @@ class YouTubeTool:
                 video_info['title'] = title
                 safe_folder_name = sanitize_filename(title)
 
+        # Chờ luồng tải ảnh Thumbnail hoàn tất (thường đã xong trước cả lúc tải xong sub)
+        thumb_thread.join(timeout=10)
+
         target_folder = os.path.join(base_output_dir, safe_folder_name)
         saved_files = []
         errors = []
 
+        thumb_bytes = thumb_holder["data"]
+        if require_both and not thumb_bytes:
+            raise RuntimeError(f"Không thể tải ảnh Thumbnail của video này ({thumb_err_holder['err'] or 'Timeout'})")
+
+        os.makedirs(target_folder, exist_ok=True)
+
         # Ghi file phụ đề nếu có
         if srt_content and successful_sub:
-            os.makedirs(target_folder, exist_ok=True)
             lang_code = successful_sub.get('code', 'sub')
             safe_name = sanitize_filename(f"{safe_folder_name}.{lang_code}")
             srt_path = os.path.join(target_folder, f"{safe_name}.srt")
@@ -1939,23 +2781,14 @@ class YouTubeTool:
         elif not require_both:
             errors.append("Không tìm thấy phụ đề nào cho video này")
 
-        # Tải ảnh Thumbnail
-        thumb_success = False
-        try:
-            os.makedirs(target_folder, exist_ok=True)
-            thumb_path = self.download_thumbnail(video_id, target_folder, safe_folder_name)
+        # Ghi ảnh Thumbnail từ RAM
+        if thumb_bytes:
+            thumb_path = os.path.join(target_folder, f"{safe_folder_name}.jpg")
+            with open(thumb_path, "wb") as f:
+                f.write(thumb_bytes)
             saved_files.append(thumb_path)
-            thumb_success = True
-        except Exception as e:
-            errors.append(f"Lỗi tải Thumbnail: {str(e)}")
-
-        if require_both and not thumb_success:
-            try:
-                if os.path.exists(target_folder):
-                    shutil.rmtree(target_folder, ignore_errors=True)
-            except Exception:
-                pass
-            raise RuntimeError("Không thể tải ảnh Thumbnail của video này")
+        elif thumb_err_holder["err"]:
+            errors.append(f"Lỗi tải Thumbnail: {thumb_err_holder['err']}")
 
         return target_folder, saved_files, errors, successful_sub
 
@@ -2104,6 +2937,7 @@ class YouTubeTool:
                     'extract_flat': 'in_playlist',
                     'skip_download': True,
                     'ignoreerrors': True,
+                    'socket_timeout': 10,
                 }
 
                 def collect_flat_entries(entries_iter):

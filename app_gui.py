@@ -317,16 +317,16 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         self.combo_threads = ttk.Combobox(
             row2,
             values=[
-                "5 file cùng lúc",
-                "8 file cùng lúc (Khuyên dùng - Siêu tốc)",
-                "10 file cùng lúc (Cực nhanh)",
-                "15 file cùng lúc (Tối đa)"
+                "8 file cùng lúc (Ổn định)",
+                "15 file cùng lúc (Khuyên dùng - Siêu tốc)",
+                "20 file cùng lúc (Cực nhanh)",
+                "30 file cùng lúc (Tối đa - Siêu tốc)"
             ],
             state="readonly",
-            width=28,
+            width=32,
             font=("Segoe UI", 9)
         )
-        self.combo_threads.set("8 file cùng lúc (Khuyên dùng - Siêu tốc)")
+        self.combo_threads.set("15 file cùng lúc (Khuyên dùng - Siêu tốc)")
         self.combo_threads.pack(side="left", padx=(6, 0))
 
         # Row 3: Nhập link trực tiếp hoặc dán nhiều link
@@ -501,9 +501,9 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         try:
             val = self.combo_threads.get()
             num = int(val.split()[0])
-            return max(1, min(num, 16))
+            return max(1, min(num, 30))
         except Exception:
-            return 8
+            return 15
 
     def get_preferred_lang(self) -> str:
         """Lấy mã ngôn ngữ ưu tiên từ combobox (chỉ Tiếng Hàn / Tiếng Nhật)."""
@@ -799,6 +799,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         url_var = tk.StringVar(value=saved_url)
         tk.Entry(box, textvariable=url_var, font=("Segoe UI", 9), bg="#3f3f46", fg="#fff", insertbackground="#fff", relief="flat", bd=5).pack(fill="x")
 
+
         btn_row = tk.Frame(dlg, bg="#18181b")
         btn_row.pack(fill="x", padx=16, pady=(4, 14))
 
@@ -828,7 +829,6 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             command=start_sync
         ).pack(side="left")
         tk.Button(btn_row, text="Hủy", font=("Segoe UI", 9), bg="#52525b", fg="#fff", relief="flat", padx=14, pady=7, cursor="hand2", command=dlg.destroy).pack(side="right")
-
 
     def _read_update_config(self, current_dir: str) -> Dict:
         config_path = os.path.join(current_dir, "update_config.json")
@@ -1576,10 +1576,15 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
                     cur_processed = processed_count
                     cur_success = success_count
 
-                # TẢI XONG THÀNH CÔNG -> TỰ ĐỘNG XÓA KHỎI HÀNG CHỜ!
-                self.after(0, self._remove_success_item, vid_id, clean_name, has_srt, sub_lang, sub_code)
-                self.after(0, self._step_progress, cur_processed)
-                self.after(0, self.set_status, f"⚡ Đang tải ({max_workers} luồng) — Hoàn tất: {cur_success}/{total_initial}", "#38bdf8")
+                # TẢI XONG THÀNH CÔNG -> GỘP CẬP NHẬT UI VÀO 1 LƯỢT ĐỂ TĂNG TỐC!
+                self.after(
+                    0,
+                    lambda vid=vid_id, cn=clean_name, hs=has_srt, sl=sub_lang, sc=sub_code, cp=cur_processed, cs=cur_success: (
+                        self._remove_success_item(vid, cn, hs, sl, sc),
+                        self._step_progress(cp),
+                        self.set_status(f"⚡ Đang tải ({max_workers} luồng) — Hoàn tất: {cs}/{total_initial}", "#38bdf8")
+                    )
+                )
 
             except Exception as e:
                 err_msg = str(e)
