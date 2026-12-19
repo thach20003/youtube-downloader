@@ -5,6 +5,7 @@ import socket
 import shutil
 import subprocess
 import zipfile
+from datetime import datetime, timezone, timedelta
 
 
 def get_local_lan_ip() -> str:
@@ -117,6 +118,21 @@ def main():
     print("\n[2/5] Dang dong goi app_gui.py thanh file YouTubeDownloader.exe...")
     print("      (Qua trinh nay mat khoang 30 giay - 1 phut, xin vui long cho...)")
 
+    dist_dir = os.path.join(base_dir, "dist")
+    os.makedirs(dist_dir, exist_ok=True)
+    tz_vn = timezone(timedelta(hours=7))
+    now_vn = datetime.now(tz_vn).strftime("%d/%m/%Y %H:%M")
+    gh_run = os.environ.get("GITHUB_RUN_NUMBER", "").strip()
+    gh_sha = os.environ.get("GITHUB_SHA", "").strip()[:7]
+    version_meta_path = os.path.join(dist_dir, "version.json")
+    with open(version_meta_path, "w", encoding="utf-8") as vf:
+        json.dump({
+            "build": f"Build #{gh_run}" if gh_run else "Local",
+            "run_number": gh_run,
+            "commit": gh_sha,
+            "built_at": now_vn,
+        }, vf, ensure_ascii=False, indent=2)
+
     pyinstaller_cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -124,6 +140,7 @@ def main():
         "--onefile",
         "--windowed",
         "--name", "YouTubeDownloader",
+        "--add-data", f"{version_meta_path}{os.pathsep}.",
         "--collect-all", "yt_dlp",
         "--copy-metadata", "yt-dlp",
         "app_gui.py"
@@ -140,7 +157,6 @@ def main():
 
     # 3. Chuan bi thu muc Portable
     print("\n[3/5] Dang tao goi YouTube_Tool_Portable de gui sang may khac...")
-    dist_dir = os.path.join(base_dir, "dist")
     portable_dir = os.path.join(dist_dir, "YouTube_Tool_Portable")
 
     if os.path.exists(portable_dir):

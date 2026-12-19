@@ -23,6 +23,38 @@ from downloader import YouTubeTool, extract_video_id, sanitize_filename, clean_v
 
 DEFAULT_SOURCE_DIR = r"C:\Users\Admin\.gemini\antigravity\scratch\youtube-downloader"
 DEFAULT_REMOTE_UPDATE_URL = "https://github.com/thach20003/youtube-downloader/releases/latest/download/YouTube_Tool_Portable.zip"
+APP_VERSION = "v1.9"
+
+
+def get_app_version_text() -> str:
+    """Đọc thông tin build từ version.json đóng gói kèm EXE (nếu có) để hiển thị rõ phiên bản đang chạy."""
+    search_dirs = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        search_dirs.append(meipass)
+    if getattr(sys, "frozen", False):
+        search_dirs.append(os.path.dirname(os.path.abspath(sys.executable)))
+    else:
+        search_dirs.append(os.path.dirname(os.path.abspath(__file__)))
+
+    for base_d in search_dirs:
+        vpath = os.path.join(base_d, "version.json")
+        if os.path.isfile(vpath):
+            try:
+                with open(vpath, "r", encoding="utf-8") as f:
+                    meta = json.load(f)
+                build_lbl = (meta.get("build") or "").strip()
+                built_at = (meta.get("built_at") or "").strip()
+                parts = [APP_VERSION]
+                if build_lbl:
+                    parts.append(build_lbl)
+                text = " • ".join(parts)
+                if built_at:
+                    text += f" ({built_at})"
+                return text
+            except Exception:
+                pass
+    return f"{APP_VERSION} (Python)" if not getattr(sys, "frozen", False) else APP_VERSION
 
 
 # ==============================================================================
@@ -131,7 +163,8 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         global app_instance
         app_instance = self
 
-        self.title("YouTube Batch Downloader - Tự Động Tải Đúng Ngôn Ngữ Sub (Hàn -> Sub Hàn, Nhật -> Sub Nhật)")
+        self.app_version_text = get_app_version_text()
+        self.title(f"YouTube Batch Downloader [{self.app_version_text}] - Tự Động Tải Đúng Ngôn Ngữ Sub")
         self.geometry("1040x780")
         self.minsize(920, 660)
         self.configure(bg="#18181b")
@@ -483,9 +516,12 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             command=self.on_open_folder
         ).pack(side="right")
 
-        # 5. Status Footer
+        # 5. Status Footer + Tên phiên bản ở thanh dưới cùng
+        footer_frame = tk.Frame(self, bg="#27272a")
+        footer_frame.pack(side="bottom", fill="x")
+
         self.status_bar = tk.Label(
-            self,
+            footer_frame,
             text="🟢 Đang lắng nghe: Mở video trên YouTube sẽ tự động thêm link vào tool!",
             font=("Segoe UI", 9),
             bg="#27272a",
@@ -494,7 +530,19 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             padx=16,
             pady=6
         )
-        self.status_bar.pack(side="bottom", fill="x")
+        self.status_bar.pack(side="left", fill="x", expand=True)
+
+        self.lbl_version = tk.Label(
+            footer_frame,
+            text=f"🏷️ Phiên bản: {self.app_version_text}",
+            font=("Segoe UI", 9, "bold"),
+            bg="#27272a",
+            fg="#38bdf8",
+            anchor="e",
+            padx=16,
+            pady=6
+        )
+        self.lbl_version.pack(side="right")
 
     def get_max_workers(self) -> int:
         """Lấy số luồng tải song song từ combobox."""
@@ -713,6 +761,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
             app_dir = source_dir or os.path.dirname(os.path.abspath(__file__))
             ans = messagebox.askyesno(
                 "Cập nhật & Đồng bộ Tool",
+                f"Phiên bản hiện tại: {self.app_version_text}\n"
                 f"Thư mục mã nguồn: {app_dir}\n\n"
                 "Tool sẽ tự động:\n"
                 "1. Cập nhật thư viện yt-dlp mới nhất.\n"
@@ -749,6 +798,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         current_dir = os.path.dirname(current_exe)
 
         if source_dir:
+
             self._open_main_pc_update_dialog(source_dir, current_exe, current_dir)
             return
 
@@ -771,7 +821,8 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
         tk.Label(dlg, text="🔄 Cập nhật & Đóng gói bản mới nhất", font=("Segoe UI", 12, "bold"), bg="#18181b", fg="#4ade80").pack(anchor="w", padx=16, pady=(14, 4))
         tk.Label(
             dlg,
-            text=f"Thư mục mã nguồn: {source_dir}\n"
+            text=f"Phiên bản hiện tại: {self.app_version_text}\n"
+                 f"Thư mục mã nguồn: {source_dir}\n"
                  "Tool sẽ tự đồng bộ code mới nhất, cập nhật yt-dlp, đóng gói lại file EXE + ZIP và tự mở lại.",
             font=("Segoe UI", 9),
             bg="#18181b",
@@ -798,7 +849,6 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
 
         url_var = tk.StringVar(value=saved_url)
         tk.Entry(box, textvariable=url_var, font=("Segoe UI", 9), bg="#3f3f46", fg="#fff", insertbackground="#fff", relief="flat", bd=5).pack(fill="x")
-
 
         btn_row = tk.Frame(dlg, bg="#18181b")
         btn_row.pack(fill="x", padx=16, pady=(4, 14))
@@ -878,6 +928,7 @@ class YouTubeBatchDownloaderGUI(tk.Tk):
                 if chosen_url:
                     ans = messagebox.askyesno(
                         "Tìm thấy nguồn cập nhật tự động",
+                        f"Phiên bản hiện tại: {self.app_version_text}\n"
                         f"Nguồn cập nhật: {source_label}\n\n"
                         "Bấm 'Yes' để phần mềm tự động tải phiên bản mới nhất, ghi đè và khởi động lại ngay!"
                     )
